@@ -157,24 +157,27 @@ struct ZipArchive {
             return Int(a)
         }
 
-        var total = u16at(eocd + 10)
         var cdOffset = u32at(eocd + 16)
+        var cdEnd = eocd
+        let countCap = 200_000
 
         // ZIP64: локатор ZIP64 EOCD стоит вплотную перед обычным EOCD.
         if eocd >= 20, u32at(eocd - 20) == 0x0706_4b50 {
             let z64Off = u64at(bytes, eocd - 20 + 8)
             if z64Off >= 0, z64Off + 56 <= bytes.count, u32at(z64Off) == 0x0606_4b50 {
-                total = u64at(bytes, z64Off + 32)
                 cdOffset = u64at(bytes, z64Off + 48)
+                cdEnd = z64Off
             }
         }
 
-        func parseEntries(from start: Int, count: Int) -> [ZipEntry] {
+        // Идём по цепочке записей каталога, пока она валидна: число записей в EOCD
+        // у некоторых сборщиков неверное (бывает 0), поэтому доверяем подписям
+        // записей и границе каталога.
+        func parseEntries(from start: Int, stopAt end: Int) -> (entries: [ZipEntry], end: Int) {
             var cursor = start
             var result: [ZipEntry] = []
-            result.reserveCapacity(min(count, 4096))
-            for _ in 0..<count {
-                guard cursor >= 0, cursor + 46 <= bytes.count, u32at(cursor) == 0x0201_4b50 else { break }
+            result.reserveCapacity(256)
+            while cursor >= 0, cursor + 46 <= end, result.count < countCap, u32at(cursor) == 0x0201_4b50 {
                 let method = u16at(cursor + 10)
                 let crc = UInt32(u32at(cursor + 16))
                 var compSize = u32at(cursor + 20)
@@ -184,7 +187,7 @@ struct ZipArchive {
                 let commentLen = u16at(cursor + 32)
                 var localOffset = u32at(cursor + 42)
                 let nameStart = cursor + 46
-                guard nameLen >= 0, nameStart + nameLen <= bytes.count else { break }
+                guard nameLen >= 0, nameStart + nameLen <= end else { break }
                 let nameBytes = Array(bytes[nameStart..<(nameStart + nameLen)])
                 var name = String(decoding: nameBytes, as: UTF8.self)
                 // Архивы, собранные на Windows, иногда пишут обратные слэши.
@@ -193,7 +196,7 @@ struct ZipArchive {
                 // ZIP64: разбираем поле 0x0001, если размеры не влезли в 32 бита.
                 if compSize == 0xFFFF_FFFF || uncompSize == 0xFFFF_FFFF || localOffset == 0xFFFF_FFFF {
                     var p = nameStart + nameLen
-                    let extraEnd = min(p + extraLen, bytes.count)
+                    let extraEnd = min(p + extraLen, end)
                     while p + 4 <= extraEnd {
                         let headerID = u16at(p)
                         let size = u16at(p + 2)
@@ -225,23 +228,94 @@ struct ZipArchive {
                 ))
                 cursor = nameStart + nameLen + extraLen + commentLen
             }
-            return result
+            return (result, cursor)
         }
 
-        let entries = parseEntries(from: cdOffset, count: total)
-        if !entries.isEmpty || total == 0 { return entries }
+        let primary = parseEntries(from: cdOffset, stopAt: cdEnd)
+        if !primary.entries.isEmpty, primary.end <= cdEnd, cdEnd - primary.end <= 64 {
+            return primary.entries
+        }
 
         // Каталог по смещению из EOCD не прочитался (архив с префиксом данных или битым
-        // смещением) — ищем центральный каталог с конца файла.
-        var candidate = eocd - 46
+        // смещением) — ищем цепочку записей, которая заканчивается ровно на границе каталога.
+        var candidate = cdEnd - 46
         while candidate >= 0 {
             if u32at(candidate) == 0x0201_4b50 {
-                let parsed = parseEntries(from: candidate, count: total)
-                if parsed.count == total { return parsed }
+                let attempt = parseEntries(from: candidate, stopAt: cdEnd)
+                if !attempt.entries.isEmpty, attempt.end <= cdEnd, cdEnd - attempt.end <= 64 {
+                    return attempt.entries
+                }
             }
             candidate -= 1
         }
         return []
+    }
+
+    // MARK: Диагностика
+
+    struct Diagnostics {
+        let size: Int
+        let headHex: String
+        let tailHex: String
+        let eocdOffset: Int
+        let totalField: Int
+        let cdOffsetField: Int
+        let cdSizeField: Int
+        let zip64: Bool
+        let parsedEntries: Int
+        let sample: [String]
+    }
+
+    /// Короткий отчёт о файле: если каталог архива так и не разобрался, по нему видно,
+    /// что это на самом деле за файл и что написано в EOCD.
+    static func diagnose(url: URL) -> Diagnostics {
+        let fm = FileManager.default
+        let size = ((try? fm.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.intValue ?? 0
+        var head: [UInt8] = []
+        var tail: [UInt8] = []
+        if let handle = try? FileHandle(forReadingFrom: url) {
+            defer { try? handle.close() }
+            head = [UInt8]((try? handle.read(upToCount: 8)) ?? Data())
+            let tailLen = min(size, 64)
+            if tailLen > 0, (try? handle.seek(toOffset: UInt64(size - tailLen))) != nil {
+                tail = [UInt8]((try? handle.read(upToCount: tailLen)) ?? Data())
+            }
+        }
+        var eocd = -1
+        var total = 0
+        var cdSize = 0
+        var cdOffset = 0
+        var zip64 = false
+        let tailStart = size - tail.count
+        if tail.count >= 22 {
+            var i = tail.count - 22
+            while i >= 0 {
+                if tail[i] == 0x50, tail[i + 1] == 0x4b, tail[i + 2] == 0x05, tail[i + 3] == 0x06 {
+                    eocd = tailStart + i
+                    total = Int(tail[i + 10]) | (Int(tail[i + 11]) << 8)
+                    cdSize = Int(UInt32(tail[i + 12]) | (UInt32(tail[i + 13]) << 8) | (UInt32(tail[i + 14]) << 16) | (UInt32(tail[i + 15]) << 24))
+                    cdOffset = Int(UInt32(tail[i + 16]) | (UInt32(tail[i + 17]) << 8) | (UInt32(tail[i + 18]) << 16) | (UInt32(tail[i + 19]) << 24))
+                    zip64 = i >= 20 && tail[i - 20] == 0x50 && tail[i - 19] == 0x4b && tail[i - 18] == 0x06 && tail[i - 17] == 0x07
+                    break
+                }
+                i -= 1
+            }
+        }
+        let entries = (try? ZipArchive(url: url))?.entries ?? []
+        return Diagnostics(size: size,
+                           headHex: hexBytes(head),
+                           tailHex: hexBytes(Array(tail.suffix(24))),
+                           eocdOffset: eocd,
+                           totalField: total,
+                           cdOffsetField: cdOffset,
+                           cdSizeField: cdSize,
+                           zip64: zip64,
+                           parsedEntries: entries.count,
+                           sample: entries.prefix(4).map { $0.path })
+    }
+
+    private static func hexBytes(_ bytes: [UInt8]) -> String {
+        bytes.map { String(format: "%02X", $0) }.joined()
     }
 
     private func u16(_ o: Int) -> UInt16 { UInt16(bytes[o]) | (UInt16(bytes[o + 1]) << 8) }

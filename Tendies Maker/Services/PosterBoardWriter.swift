@@ -117,11 +117,16 @@ enum PosterBoardWriter {
         let extNames = descriptors.keys.sorted().joined(separator: ", ")
         step("Дескрипторов в архиве: \(descriptorCount) (\(extNames))")
         guard descriptorCount > 0 else {
-            let sample = extracted.prefix(4).map { $0.count > 70 ? String($0.prefix(70)) + "…" : $0 }
-                .joined(separator: " · ")
-            let hint = sample.isEmpty ? "Архив пуст." : "Внутри: \(sample)"
+            let d = ZipArchive.diagnose(url: tendiesURL)
+            var lines: [String] = ["В архиве нет дескрипторов (папка descriptors/)."]
+            lines.append("файл \(d.size) Б · распаковано \(extracted.count) · записей \(d.parsedEntries)")
+            lines.append("начало \(d.headHex) · конец \(d.tailHex)")
+            lines.append("EOCD @\(d.eocdOffset): всего \(d.totalField), CD @\(d.cdOffsetField)/\(d.cdSizeField)\(d.zip64 ? " zip64" : "")")
+            if !d.sample.isEmpty {
+                lines.append("записи: " + d.sample.joined(separator: " · "))
+            }
             return InstallResult(ok: false,
-                                 message: "В архиве нет дескрипторов (папка descriptors/). \(hint)",
+                                 message: lines.joined(separator: "\n"),
                                  installedPath: nil)
         }
 
