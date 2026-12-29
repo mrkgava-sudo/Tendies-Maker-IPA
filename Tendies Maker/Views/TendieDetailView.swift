@@ -331,12 +331,22 @@ struct ApplySheet: View {
         lastAttempt = []
         let box = ApplyLogBox()
         Task { @MainActor in
-            // Даём SwiftUI показать «Записываем…», затем всё синхронно в главном потоке —
-            // как в PoC hotd0g и в mond.
-            try? await Task.sleep(nanoseconds: 80_000_000)
-            let res = PosterBoardWriter.install(tendiesURL: fileURL, name: name) { line in
-                box.add(line)
+            let refresher = Task { @MainActor in
+                while !Task.isCancelled {
+                    log = box.snapshot()
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                }
             }
+            // Побеги и поиск контейнера бывают долгими (обход inode) — уводим с главного потока,
+            // чтобы окно не замирало.
+            let res: PosterBoardWriter.InstallResult = await withCheckedContinuation { cont in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    cont.resume(returning: PosterBoardWriter.install(tendiesURL: fileURL, name: name) { line in
+                        box.add(line)
+                    })
+                }
+            }
+            refresher.cancel()
             log = box.snapshot()
             result = res
             lastInstall = PosterBoardWriter.lastInstall
@@ -352,8 +362,11 @@ struct ApplySheet: View {
         isApplying = true
         result = nil
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 80_000_000)
-            let res = PosterBoardWriter.undoLastInstall()
+            let res: PosterBoardWriter.InstallResult = await withCheckedContinuation { cont in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    cont.resume(returning: PosterBoardWriter.undoLastInstall())
+                }
+            }
             result = res
             lastInstall = PosterBoardWriter.lastInstall
             isApplying = false

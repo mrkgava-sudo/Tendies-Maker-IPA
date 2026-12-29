@@ -219,6 +219,16 @@ enum PosterBoardWriter {
     private static func openAccess() -> (access: Access?, detail: String) {
         var notes: [String] = []
 
+        // 1. hotd0g — быстрый путь (iOS 15.0–27.3): сразу даёт доступ ко всему дереву контейнеров.
+        let grant = Hotd0gBridge.shared.grantContainers()
+        if grant.ok, let container = posterBoardContainer() {
+            ApplyLog.add("hotd0g: контейнер \(container.path)")
+            return (Access(method: .hotd0g, container: container), "hotd0g (\(grant.detail))")
+        }
+        notes.append("hotd0g: \(grant.detail)")
+
+        // 2. Побеги из mond: worse_query (нужна App Group), затем bad_query.
+        //    Они перечисляют контейнеры обходом inode, поэтому только как запасной путь.
         for method in [Method.worseQuery, Method.badQuery] {
             guard let mond = method.mond, MondAccess.isAvailable(mond) else {
                 notes.append("\(method.rawValue): нет App Group")
@@ -231,12 +241,6 @@ enum PosterBoardWriter {
             notes.append("\(method.rawValue): не сработал")
         }
 
-        let grant = Hotd0gBridge.shared.grantContainers()
-        if grant.ok, let container = posterBoardContainer() {
-            ApplyLog.add("hotd0g: контейнер \(container.path)")
-            return (Access(method: .hotd0g, container: container), "hotd0g (\(grant.detail))")
-        }
-        notes.append("hotd0g: \(grant.detail)")
         return (nil, notes.joined(separator: "; "))
     }
 

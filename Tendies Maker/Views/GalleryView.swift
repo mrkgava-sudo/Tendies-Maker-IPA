@@ -419,10 +419,13 @@ struct RemoteWallpaperDetail: View {
                 let item = try await library.addFile(at: tmp, name: title, source: .downloaded,
                                                      originURL: url.absoluteString, preview: nil)
                 applyState = "Записываем в ПостерБорд…"
-                try? await Task.sleep(nanoseconds: 80_000_000)
                 let fileURL = library.fileURL(for: item)
                 let name = item.name
-                let res = PosterBoardWriter.install(tendiesURL: fileURL, name: name) { _ in }
+                let res: PosterBoardWriter.InstallResult = await withCheckedContinuation { cont in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        cont.resume(returning: PosterBoardWriter.install(tendiesURL: fileURL, name: name) { _ in })
+                    }
+                }
                 if res.ok {
                     ApplyLog.clearCrashLog()
                     _ = PosterBoardWriter.openPosterBoard()
