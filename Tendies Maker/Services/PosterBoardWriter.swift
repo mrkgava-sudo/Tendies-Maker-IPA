@@ -135,7 +135,7 @@ enum PosterBoardWriter {
         step("Распаковываем .tendies…")
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("tendies-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: tempRoot) }
-        let unpacked: (entries: Int, written: [String])
+        let unpacked: (entries: Int, written: [String], note: String)
         do {
             unpacked = try extract(tendiesURL, to: tempRoot)
         } catch {
@@ -160,7 +160,8 @@ enum PosterBoardWriter {
             if !d.sample.isEmpty {
                 lines.append("записи: " + d.sample.joined(separator: " · "))
             }
-            writeReport(tendiesURL: tendiesURL, extracted: unpacked.written, error: lines[0], diagnostics: d)
+            lines.append("распаковка: \(unpacked.note)")
+            writeReport(tendiesURL: tendiesURL, extracted: unpacked.written, error: lines.joined(separator: " · "), diagnostics: d)
             lines.append("Отчёт: «Файлы» → «На iPhone» → Tendies Maker → tendies-report.txt")
             return InstallResult(ok: false,
                                  message: lines.joined(separator: "\n"),
@@ -376,28 +377,47 @@ enum PosterBoardWriter {
 
     // MARK: - Архив
 
-    private static func extract(_ archiveURL: URL, to destination: URL) throws -> (entries: Int, written: [String]) {
+    private static func extract(_ archiveURL: URL, to destination: URL) throws -> (entries: Int, written: [String], note: String) {
         let fm = FileManager.default
         let archive = try ZipArchive(url: archiveURL)
         ApplyLog.add("записей в архиве: \(archive.entries.count)")
         try fm.createDirectory(at: destination, withIntermediateDirectories: true)
-        let basePath = destination.standardizedFileURL.path
-        let basePrefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
+        var base = destination.path
+        while base.hasSuffix("/") { base.removeLast() }
         var written: [String] = []
-        for entry in archive.entries where !entry.isDirectory {
+        var dirs = 0
+        var skipped = 0
+        var firstSkip = ""
+        var firstFile = ""
+        for entry in archive.entries {
+            if entry.isDirectory {
+                dirs += 1
+                continue
+            }
+            if firstFile.isEmpty { firstFile = entry.path }
             let parts = entry.path.split(separator: "/").map(String.init)
-            if parts.isEmpty || parts.contains("..") { continue }
-            if parts.contains("__MACOSX") || parts.last == ".DS_Store" { continue }
-            let fileURL = destination.appendingPathComponent(entry.path)
-            let resolved = fileURL.standardizedFileURL.path
-            guard resolved.hasPrefix(basePrefix) else { continue }
-            try fm.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if parts.isEmpty || parts.contains("..") {
+                skipped += 1
+                if firstSkip.isEmpty { firstSkip = "путь «\(entry.path)»" }
+                continue
+            }
+            if parts.contains("__MACOSX") || parts.last == ".DS_Store" {
+                skipped += 1
+                continue
+            }
+            let full = base + "/" + entry.path
+            let parent = (full as NSString).deletingLastPathComponent
+            try fm.createDirectory(atPath: parent, withIntermediateDirectories: true)
             let data = try archive.data(for: entry)
-            try data.write(to: fileURL, options: .atomic)
+            try data.write(to: URL(fileURLWithPath: full), options: .atomic)
             written.append(entry.path)
         }
         ApplyLog.add("распаковано файлов: \(written.count)")
-        return (archive.entries.count, written)
+        let files = archive.entries.count - dirs
+        var note = "файловых записей \(files), папок \(dirs), пропущено \(skipped)"
+        if !firstSkip.isEmpty { note += ", первый пропуск: \(firstSkip)" }
+        if !firstFile.isEmpty { note += ", первый файл: \(firstFile)" }
+        return (archive.entries.count, written, note)
     }
 
     // MARK: - Поиск дескрипторов в архиве
