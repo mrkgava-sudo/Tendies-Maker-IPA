@@ -48,16 +48,20 @@ struct ContentView: View {
                     .zIndex(5)
             }
         }
-        .environmentObject(appState)
-        .environmentObject(library)
-        .environmentObject(pairing)
-        .environmentObject(remote)
+        // .sheet должен стоять ДО .environmentObject: иначе содержимое окна
+        // не получает объекты окружения и падает на @EnvironmentObject.
         .onOpenURL { url in
             handleOpen(url)
         }
         .sheet(item: $appState.applyTendie) { item in
             ApplySheet(tendie: item)
+                .environmentObject(appState)
+                .environmentObject(library)
         }
+        .environmentObject(appState)
+        .environmentObject(library)
+        .environmentObject(pairing)
+        .environmentObject(remote)
     }
 
     private func handleOpen(_ url: URL) {
