@@ -139,8 +139,10 @@ enum PosterBoardWriter {
         do {
             unpacked = try extract(tendiesURL, to: tempRoot)
         } catch {
+            let message = "Не удалось распаковать .tendies: \(error.localizedDescription)"
+            writeReport(tendiesURL: tendiesURL, extracted: [], error: message)
             return InstallResult(ok: false,
-                                 message: "Не удалось распаковать .tendies: \(error.localizedDescription)",
+                                 message: message + "\nОтчёт: «Файлы» → «На iPhone» → Tendies Maker → tendies-report.txt",
                                  installedPath: nil)
         }
         step("Записей в архиве: \(unpacked.entries), распаковано файлов: \(unpacked.written.count)")
@@ -158,6 +160,8 @@ enum PosterBoardWriter {
             if !d.sample.isEmpty {
                 lines.append("записи: " + d.sample.joined(separator: " · "))
             }
+            writeReport(tendiesURL: tendiesURL, extracted: unpacked.written, error: lines[0], diagnostics: d)
+            lines.append("Отчёт: «Файлы» → «На iPhone» → Tendies Maker → tendies-report.txt")
             return InstallResult(ok: false,
                                  message: lines.joined(separator: "\n"),
                                  installedPath: nil)
@@ -345,6 +349,29 @@ enum PosterBoardWriter {
         return InstallResult(ok: true,
                              message: "Установка «\(last.name)» отменена (удалено папок: \(removed)). Откройте ПостерБорд и закройте его из списка приложений, чтобы обои исчезли.",
                              installedPath: nil)
+    }
+
+    // MARK: - Отчёт о разборе
+
+    private static func writeReport(tendiesURL: URL, extracted: [String], error: String, diagnostics: ZipArchive.Diagnostics? = nil) {
+        let d = diagnostics ?? ZipArchive.diagnose(url: tendiesURL)
+        var lines: [String] = []
+        lines.append("Tendies Maker — отчёт о разборе .tendies")
+        lines.append("дата: \(ISO8601DateFormatter().string(from: Date()))")
+        lines.append("iOS: \(ProcessInfo.processInfo.operatingSystemVersionString)")
+        lines.append("файл: \(tendiesURL.lastPathComponent), \(d.size) Б")
+        lines.append("ошибка: \(error)")
+        lines.append("")
+        lines.append("EOCD: @\(d.eocdOffset) всего \(d.totalField) CD @\(d.cdOffsetField) размер \(d.cdSizeField) zip64 \(d.zip64)")
+        lines.append("сигнатуры: локальных заголовков \(d.localHeaders) (первый @\(d.firstLocalHeader)), записей каталога \(d.cdRecords), EOCD \(d.eocdRecords)")
+        lines.append("начало: \(d.headHex)")
+        lines.append("конец: \(d.tailHex)")
+        lines.append("прочитано записей: \(d.parsedEntries)")
+        for path in d.sample { lines.append("  запись: \(path)") }
+        lines.append("")
+        lines.append("распаковано файлов: \(extracted.count)")
+        for path in extracted.prefix(400) { lines.append("  \(path)") }
+        ApplyLog.writeReport(lines.joined(separator: "\n"))
     }
 
     // MARK: - Архив

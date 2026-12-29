@@ -105,4 +105,14 @@ enum ApplyLog {
     static func clearCrashLog() {
         try? FileManager.default.removeItem(at: crashLogURL)
     }
+
+    /// Отчёт о разборе .tendies — его можно приложить в чат из приложения «Файлы».
+    static var reportURL: URL {
+        if let url = documentsURL?.appendingPathComponent("tendies-report.txt") { return url }
+        return URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("tendies-report.txt")
+    }
+
+    static func writeReport(_ text: String) {
+        try? Data(text.utf8).write(to: reportURL, options: .atomic)
+    }
 }

@@ -312,6 +312,10 @@ struct ZipArchive {
         let size: Int
         let headHex: String
         let tailHex: String
+        let localHeaders: Int
+        let firstLocalHeader: Int
+        let cdRecords: Int
+        let eocdRecords: Int
         let eocdOffset: Int
         let totalField: Int
         let cdOffsetField: Int
@@ -321,52 +325,62 @@ struct ZipArchive {
         let sample: [String]
     }
 
-    /// Короткий отчёт о файле: если каталог архива так и не разобрался, по нему видно,
-    /// что это на самом деле за файл и что написано в EOCD.
+    /// Полный отчёт о файле: если каталог архива так и не разобрался, по нему видно,
+    /// что это на самом деле за файл, какие в нём сигнатуры ZIP и что написано в EOCD.
     static func diagnose(url: URL) -> Diagnostics {
         let fm = FileManager.default
         let size = ((try? fm.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.intValue ?? 0
-        var head: [UInt8] = []
-        var tail: [UInt8] = []
-        if let handle = try? FileHandle(forReadingFrom: url) {
-            defer { try? handle.close() }
-            head = [UInt8]((try? handle.read(upToCount: 8)) ?? Data())
-            let tailLen = min(size, 64)
-            if tailLen > 0, (try? handle.seek(toOffset: UInt64(size - tailLen))) != nil {
-                tail = [UInt8]((try? handle.read(upToCount: tailLen)) ?? Data())
+        let bytes: [UInt8] = (try? Data(contentsOf: url)).map { [UInt8]($0) } ?? []
+
+        var localHeaders = 0
+        var firstLocal = -1
+        var cdRecords = 0
+        var eocdRecords = 0
+        var eocdLast = -1
+        var i = 0
+        let count = bytes.count
+        while i + 4 <= count {
+            if bytes[i] == 0x50, bytes[i + 1] == 0x4b {
+                let b2 = bytes[i + 2], b3 = bytes[i + 3]
+                if b2 == 0x03 && b3 == 0x04 {
+                    localHeaders += 1
+                    if firstLocal < 0 { firstLocal = i }
+                } else if b2 == 0x01 && b3 == 0x02 {
+                    cdRecords += 1
+                } else if b2 == 0x05 && b3 == 0x06 {
+                    eocdRecords += 1
+                    eocdLast = i
+                }
             }
+            i += 1
         }
-        var eocd = -1
+
         var total = 0
         var cdSize = 0
         var cdOffset = 0
         var zip64 = false
-        let tailStart = size - tail.count
-        if tail.count >= 22 {
-            var i = tail.count - 22
-            while i >= 0 {
-                if tail[i] == 0x50, tail[i + 1] == 0x4b, tail[i + 2] == 0x05, tail[i + 3] == 0x06 {
-                    eocd = tailStart + i
-                    total = Int(tail[i + 10]) | (Int(tail[i + 11]) << 8)
-                    cdSize = Int(UInt32(tail[i + 12]) | (UInt32(tail[i + 13]) << 8) | (UInt32(tail[i + 14]) << 16) | (UInt32(tail[i + 15]) << 24))
-                    cdOffset = Int(UInt32(tail[i + 16]) | (UInt32(tail[i + 17]) << 8) | (UInt32(tail[i + 18]) << 16) | (UInt32(tail[i + 19]) << 24))
-                    zip64 = i >= 20 && tail[i - 20] == 0x50 && tail[i - 19] == 0x4b && tail[i - 18] == 0x06 && tail[i - 17] == 0x07
-                    break
-                }
-                i -= 1
-            }
+        if eocdLast >= 0, eocdLast + 22 <= count {
+            total = Int(bytes[eocdLast + 10]) | (Int(bytes[eocdLast + 11]) << 8)
+            cdSize = Int(UInt32(bytes[eocdLast + 12]) | (UInt32(bytes[eocdLast + 13]) << 8) | (UInt32(bytes[eocdLast + 14]) << 16) | (UInt32(bytes[eocdLast + 15]) << 24))
+            cdOffset = Int(UInt32(bytes[eocdLast + 16]) | (UInt32(bytes[eocdLast + 17]) << 8) | (UInt32(bytes[eocdLast + 18]) << 16) | (UInt32(bytes[eocdLast + 19]) << 24))
+            zip64 = eocdLast >= 20 && bytes[eocdLast - 20] == 0x50 && bytes[eocdLast - 19] == 0x4b && bytes[eocdLast - 18] == 0x06 && bytes[eocdLast - 17] == 0x07
         }
+
         let entries = (try? ZipArchive(url: url))?.entries ?? []
         return Diagnostics(size: size,
-                           headHex: hexBytes(head),
-                           tailHex: hexBytes(Array(tail.suffix(24))),
-                           eocdOffset: eocd,
+                           headHex: hexBytes(Array(bytes.prefix(24))),
+                           tailHex: hexBytes(Array(bytes.suffix(24))),
+                           localHeaders: localHeaders,
+                           firstLocalHeader: firstLocal,
+                           cdRecords: cdRecords,
+                           eocdRecords: eocdRecords,
+                           eocdOffset: eocdLast,
                            totalField: total,
                            cdOffsetField: cdOffset,
                            cdSizeField: cdSize,
                            zip64: zip64,
                            parsedEntries: entries.count,
-                           sample: entries.prefix(4).map { $0.path })
+                           sample: entries.prefix(6).map { $0.path })
     }
 
     private static func hexBytes(_ bytes: [UInt8]) -> String {
