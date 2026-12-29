@@ -381,14 +381,16 @@ enum PosterBoardWriter {
         let archive = try ZipArchive(url: archiveURL)
         ApplyLog.add("записей в архиве: \(archive.entries.count)")
         try fm.createDirectory(at: destination, withIntermediateDirectories: true)
-        let base = destination.standardizedFileURL.path
+        let basePath = destination.standardizedFileURL.path
+        let basePrefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
         var written: [String] = []
         for entry in archive.entries where !entry.isDirectory {
             let parts = entry.path.split(separator: "/").map(String.init)
             if parts.isEmpty || parts.contains("..") { continue }
             if parts.contains("__MACOSX") || parts.last == ".DS_Store" { continue }
             let fileURL = destination.appendingPathComponent(entry.path)
-            guard fileURL.standardizedFileURL.path.hasPrefix(base + "/") else { continue }
+            let resolved = fileURL.standardizedFileURL.path
+            guard resolved.hasPrefix(basePrefix) else { continue }
             try fm.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             let data = try archive.data(for: entry)
             try data.write(to: fileURL, options: .atomic)
@@ -501,8 +503,10 @@ enum PosterBoardWriter {
 
     private static func copyContents(of source: URL, into destination: URL) throws {
         let fm = FileManager.default
-        let children = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+        // Скрытые файлы тоже нужны (например .com.apple.posterkit.provider.contents.configurableOptions.plist) — как в mond.
+        let children = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil, options: [])
         for child in children {
+            if child.lastPathComponent == ".DS_Store" { continue }
             let target = destination.appendingPathComponent(child.lastPathComponent)
             if fm.fileExists(atPath: target.path) { try? fm.removeItem(at: target) }
             try fm.copyItem(at: child, to: target)
