@@ -17,7 +17,11 @@ final class Hotd0gBridge {
     private let lock = NSLock()
     private var connected = false
 
-    private init() {}
+    private init() {
+        hd_set_logger { line in
+            ApplyLog.add("hotd0g> \(line ?? "")")
+        }
+    }
 
     private func dict(_ value: Any?) -> [String: Any] {
         if let d = value as? [String: Any] { return d }
@@ -51,21 +55,22 @@ final class Hotd0gBridge {
         let r = dict(hd_safe_connect())
         let ok = flag(r["ok"])
         if ok { connected = true }
-        return (ok, text(r["control"]) ?? text(r["error"]) ?? "нет ответа")
+        let detail = text(r["control"]) ?? text(r["error"]) ?? "нет ответа"
+        ApplyLog.add("connect: ok=\(ok) detail=\(detail)")
+        return (ok, detail)
     }
 
     /// Доступ к контейнерам приложений через PhotosFileProvider (path traversal).
     func grantContainers() -> (ok: Bool, detail: String) {
+        ApplyLog.add("grantContainers: connect")
         let c = connect()
         guard c.ok else { return (false, "siriactionsd недоступен: \(c.detail)") }
         let r = dict(hd_safe_photos_grant(Self.containersRoot))
-        if flag(r["ok"]) { return (true, "PhotosFileProvider") }
-        let g = dict(hd_safe_photos_grant(Self.containersRoot))
-        if flag(g["ok"]) { return (true, "bookmark grant") }
-        if let err = text(r["error"]), err.contains("NSException") || err.contains("exception:") {
-            return (false, err)
+        if flag(r["ok"]) {
+            return (true, "PhotosFileProvider, токен \(text(r["tokenClass"]) ?? "?")")
         }
-        return (false, text(r["error"]) ?? text(g["error"]) ?? "доступ не выдан")
+        let reason = text(r["error"]) ?? text(r["state"]) ?? text(r["detail"]) ?? "доступ не выдан"
+        return (false, reason)
     }
 
     /// Доступ к /private/var/mobile/Library через inode (LocalStorage fid=).

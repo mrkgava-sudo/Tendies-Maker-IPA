@@ -166,6 +166,7 @@ struct ApplySheet: View {
     @State private var result: PosterBoardWriter.InstallResult?
     @State private var lastInstall: PosterBoardWriter.LastInstall?
     @State private var openNote: String?
+    @State private var crashText: String?
 
     var body: some View {
         NavigationStack {
@@ -176,6 +177,29 @@ struct ApplySheet: View {
                         Text("\(formatBytes(tendie.sizeBytes)) · .tendies")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+
+                    if let crashText {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Прошлый запуск завершился падением")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Palette.amber)
+                                Spacer()
+                                Button("Скрыть") {
+                                    ApplyLog.clearCrashLog()
+                                    self.crashText = nil
+                                }
+                                .font(.caption2)
+                            }
+                            Text(crashText)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
 
                     Button {
@@ -200,7 +224,7 @@ struct ApplySheet: View {
                     } label: {
                         HStack(spacing: 8) {
                             if isApplying { ProgressView().tint(.primary) }
-                            Text(isApplying ? "Записываем…" : "Записать обои в ПостерБорд (hotd0g)")
+                            Text(isApplying ? "Записываем…" : "Записать обои в ПостерБорд")
                                 .fontWeight(.semibold)
                         }
                         .frame(maxWidth: .infinity)
@@ -234,7 +258,7 @@ struct ApplySheet: View {
                                 Text("Отменить установку «\(last.name)»").font(.footnote)
                             }
                         }
-                        Text("После записи перезагрузите iPhone и выберите обои в редакторе экрана блокировки (Collections).")
+                        Text("После записи откройте ПостерБорд, закройте его из списка приложений и перезагрузите iPhone — обои появятся в редакторе экрана блокировки (Collections).")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -243,6 +267,11 @@ struct ApplySheet: View {
 
                     Text("Если hotd0g не сработал: сохраните .tendies кнопкой «Поделиться» и примените через Nugget на компьютере или через AirCard / TendiesWallpaper.")
                         .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Text("Если приложение вылетит — журнал останется в «Файлы» → «На iPhone» → Tendies Maker (apply.log и crash.log).")
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
@@ -262,7 +291,10 @@ struct ApplySheet: View {
                     Button("Готово") { dismiss() }
                 }
             }
-            .onAppear { lastInstall = PosterBoardWriter.lastInstall }
+            .onAppear {
+                lastInstall = PosterBoardWriter.lastInstall
+                crashText = ApplyLog.crashLogText
+            }
         }
     }
 
@@ -273,25 +305,20 @@ struct ApplySheet: View {
         log = []
         result = nil
         let box = ApplyLogBox()
-        Task {
-            let refresher = Task { @MainActor in
-                while !Task.isCancelled {
-                    log = box.snapshot()
-                    try? await Task.sleep(nanoseconds: 150_000_000)
-                }
+        Task { @MainActor in
+            // Даём SwiftUI показать «Записываем…», затем всё синхронно в главном потоке —
+            // как в PoC hotd0g и в mond.
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            let res = PosterBoardWriter.install(tendiesURL: fileURL, name: name) { line in
+                box.add(line)
             }
-            let res: PosterBoardWriter.InstallResult = await withCheckedContinuation { cont in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let r = PosterBoardWriter.install(tendiesURL: fileURL, name: name) { line in
-                        box.add(line)
-                    }
-                    cont.resume(returning: r)
-                }
-            }
-            refresher.cancel()
             log = box.snapshot()
             result = res
             lastInstall = PosterBoardWriter.lastInstall
+            if res.ok {
+                ApplyLog.clearCrashLog()
+                crashText = nil
+            }
             isApplying = false
         }
     }
@@ -299,12 +326,9 @@ struct ApplySheet: View {
     private func undo() {
         isApplying = true
         result = nil
-        Task {
-            let res: PosterBoardWriter.InstallResult = await withCheckedContinuation { cont in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    cont.resume(returning: PosterBoardWriter.undoLastInstall())
-                }
-            }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            let res = PosterBoardWriter.undoLastInstall()
             result = res
             lastInstall = PosterBoardWriter.lastInstall
             isApplying = false
