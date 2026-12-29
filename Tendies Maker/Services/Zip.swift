@@ -1,0 +1,412 @@
+//
+//  Zip.swift
+//  Tendies Maker
+//
+//  Минимальный ZIP-архиватор и читатель без внешних зависимостей.
+//  Нужен для упаковки .tendies и для инспектора чужих архивов.
+//
+
+import Foundation
+import Compression
+
+enum ZipError: LocalizedError {
+    case invalidArchive
+    case corruptEntry(String)
+    case unsupported(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidArchive: return "Архив повреждён или это не ZIP"
+        case .corruptEntry(let name): return "Не удалось прочитать «\(name)»"
+        case .unsupported(let what): return "Неподдерживаемый формат: \(what)"
+        }
+    }
+}
+
+// MARK: - CRC32
+
+enum CRC32 {
+    private static let table: [UInt32] = {
+        (0..<256).map { index -> UInt32 in
+            var c = UInt32(index)
+            for _ in 0..<8 {
+                c = (c & 1) != 0 ? (0xEDB8_8320 ^ (c >> 1)) : (c >> 1)
+            }
+            return c
+        }
+    }()
+
+    static func compute(_ bytes: [UInt8]) -> UInt32 {
+        var c: UInt32 = 0xFFFF_FFFF
+        for b in bytes {
+            c = table[Int((c ^ UInt32(b)) & 0xFF)] ^ (c >> 8)
+        }
+        return c ^ 0xFFFF_FFFF
+    }
+}
+
+// MARK: - Deflate
+
+enum RawDeflate {
+    static func compress(_ data: Data) -> Data? {
+        guard !data.isEmpty else { return Data() }
+        let source = [UInt8](data)
+        let capacity = source.count + 1024 + source.count / 100
+        var output = [UInt8](repeating: 0, count: capacity)
+        let written = output.withUnsafeMutableBufferPointer { dst -> Int in
+            source.withUnsafeBufferPointer { src -> Int in
+                guard let d = dst.baseAddress, let s = src.baseAddress else { return 0 }
+                return compression_encode_buffer(d, capacity, s, source.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard written > 0 else { return nil }
+        return Data(output.prefix(written))
+    }
+
+    static func decompress(_ data: Data, expectedSize: Int) -> Data? {
+        if expectedSize == 0 { return Data() }
+        let source = [UInt8](data)
+        var output = [UInt8](repeating: 0, count: expectedSize)
+        let written = output.withUnsafeMutableBufferPointer { dst -> Int in
+            source.withUnsafeBufferPointer { src -> Int in
+                guard let d = dst.baseAddress, let s = src.baseAddress else { return 0 }
+                return compression_decode_buffer(d, expectedSize, s, source.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard written > 0 else { return nil }
+        return Data(output.prefix(written))
+    }
+}
+
+// MARK: - Reader
+
+struct ZipEntry: Identifiable, Hashable {
+    let path: String
+    let method: UInt16
+    let uncompressedSize: Int
+    let compressedSize: Int
+    let crc32: UInt32
+    let localHeaderOffset: Int
+    let isDirectory: Bool
+
+    var id: String { path }
+}
+
+struct ZipArchive {
+    private let bytes: [UInt8]
+    let entries: [ZipEntry]
+
+    init(data: Data) throws {
+        self.bytes = [UInt8](data)
+        self.entries = try ZipArchive.parseCentralDirectory(bytes)
+    }
+
+    init(url: URL) throws {
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        try self.init(data: data)
+    }
+
+    var totalUncompressedSize: Int {
+        entries.reduce(0) { $0 + ($1.isDirectory ? 0 : $1.uncompressedSize) }
+    }
+
+    func data(for entry: ZipEntry) throws -> Data {
+        guard !entry.isDirectory else { return Data() }
+        let offset = entry.localHeaderOffset
+        guard offset >= 0, offset + 30 <= bytes.count else { throw ZipError.corruptEntry(entry.path) }
+        guard u32(offset) == 0x0403_4b50 else { throw ZipError.corruptEntry(entry.path) }
+        let nameLen = Int(u16(offset + 26))
+        let extraLen = Int(u16(offset + 28))
+        let start = offset + 30 + nameLen + extraLen
+        let end = start + entry.compressedSize
+        guard start >= 0, end <= bytes.count, start <= end else { throw ZipError.corruptEntry(entry.path) }
+        let payload = Data(bytes[start..<end])
+        switch entry.method {
+        case 0:
+            return payload
+        case 8:
+            guard let out = RawDeflate.decompress(payload, expectedSize: entry.uncompressedSize) else {
+                throw ZipError.corruptEntry(entry.path)
+            }
+            return out
+        default:
+            throw ZipError.unsupported("метод сжатия \(entry.method)")
+        }
+    }
+
+    // MARK: Parsing
+
+    private static func parseCentralDirectory(_ bytes: [UInt8]) throws -> [ZipEntry] {
+        guard bytes.count >= 22 else { throw ZipError.invalidArchive }
+        // Ищем EOCD с конца (комментарий может занимать до 65535 байт).
+        let searchStart = max(0, bytes.count - 22 - 65535)
+        var eocd = -1
+        var i = bytes.count - 22
+        while i >= searchStart {
+            if bytes[i] == 0x50, bytes[i + 1] == 0x4b, bytes[i + 2] == 0x05, bytes[i + 3] == 0x06 {
+                eocd = i
+                break
+            }
+            i -= 1
+        }
+        guard eocd >= 0, eocd + 22 <= bytes.count else { throw ZipError.invalidArchive }
+
+        func u16at(_ o: Int) -> Int { Int(bytes[o]) | (Int(bytes[o + 1]) << 8) }
+        func u32at(_ o: Int) -> Int {
+            let a = UInt32(bytes[o]) | (UInt32(bytes[o + 1]) << 8) | (UInt32(bytes[o + 2]) << 16) | (UInt32(bytes[o + 3]) << 24)
+            return Int(a)
+        }
+
+        let total = u16at(eocd + 10)
+        let cdOffset = u32at(eocd + 16)
+        var cursor = cdOffset
+        var result: [ZipEntry] = []
+        result.reserveCapacity(min(total, 4096))
+
+        for _ in 0..<total {
+            guard cursor + 46 <= bytes.count, u32at(cursor) == 0x0201_4b50 else { break }
+            let method = u16at(cursor + 10)
+            let crc = UInt32(u32at(cursor + 16))
+            var compSize = u32at(cursor + 20)
+            var uncompSize = u32at(cursor + 24)
+            let nameLen = u16at(cursor + 28)
+            let extraLen = u16at(cursor + 30)
+            let commentLen = u16at(cursor + 32)
+            var localOffset = u32at(cursor + 42)
+            let nameStart = cursor + 46
+            guard nameStart + nameLen <= bytes.count else { break }
+            let nameBytes = Array(bytes[nameStart..<(nameStart + nameLen)])
+            let name = String(decoding: nameBytes, as: UTF8.self)
+
+            // ZIP64: разбираем поле 0x0001, если размеры не влезли в 32 бита.
+            if compSize == 0xFFFF_FFFF || uncompSize == 0xFFFF_FFFF || localOffset == 0xFFFF_FFFF {
+                var p = nameStart + nameLen
+                let extraEnd = min(p + extraLen, bytes.count)
+                while p + 4 <= extraEnd {
+                    let headerID = u16at(p)
+                    let size = u16at(p + 2)
+                    if headerID == 0x0001 {
+                        var q = p + 4
+                        if uncompSize == 0xFFFF_FFFF, q + 8 <= extraEnd {
+                            uncompSize = u64at(bytes, q); q += 8
+                        }
+                        if compSize == 0xFFFF_FFFF, q + 8 <= extraEnd {
+                            compSize = u64at(bytes, q); q += 8
+                        }
+                        if localOffset == 0xFFFF_FFFF, q + 8 <= extraEnd {
+                            localOffset = u64at(bytes, q); q += 8
+                        }
+                        break
+                    }
+                    p += 4 + size
+                }
+            }
+
+            result.append(ZipEntry(
+                path: name,
+                method: UInt16(method),
+                uncompressedSize: uncompSize,
+                compressedSize: compSize,
+                crc32: crc,
+                localHeaderOffset: localOffset,
+                isDirectory: name.hasSuffix("/")
+            ))
+            cursor = nameStart + nameLen + extraLen + commentLen
+        }
+        return result
+    }
+
+    private func u16(_ o: Int) -> UInt16 { UInt16(bytes[o]) | (UInt16(bytes[o + 1]) << 8) }
+    private func u32(_ o: Int) -> UInt32 {
+        UInt32(bytes[o]) | (UInt32(bytes[o + 1]) << 8) | (UInt32(bytes[o + 2]) << 16) | (UInt32(bytes[o + 3]) << 24)
+    }
+}
+
+private func u64at(_ bytes: [UInt8], _ o: Int) -> Int {
+    var v: UInt64 = 0
+    for k in 0..<8 { v |= UInt64(bytes[o + k]) << (8 * UInt64(k)) }
+    return Int(truncatingIfNeeded: v)
+}
+
+// MARK: - Writer
+
+enum ZipWriter {
+    /// Папки и файлы, которые не стоит сжимать: JPEG/PNG уже сжаты.
+    private static let storeExtensions: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "gif", "webp", "mp4", "mov", "zip"]
+
+    /// Упаковывает содержимое папки в ZIP-файл (потоково, чтобы не держать всё в памяти).
+    static func archive(directory: URL, to destination: URL) throws {
+        let fm = FileManager.default
+        var files: [String] = []
+        var directories: Set<String> = []
+        if let enumerator = fm.enumerator(at: directory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
+            for case let url as URL in enumerator {
+                let values = try? url.resourceValues(forKeys: [.isDirectoryKey])
+                let isDir = values?.isDirectory ?? false
+                let relative = url.path.replacingOccurrences(of: directory.path + "/", with: "")
+                if isDir {
+                    directories.insert(relative + "/")
+                } else if !relative.isEmpty {
+                    files.append(relative)
+                    var parent = (relative as NSString).deletingLastPathComponent
+                    while !parent.isEmpty && parent != "." {
+                        directories.insert(parent + "/")
+                        parent = (parent as NSString).deletingLastPathComponent
+                    }
+                }
+            }
+        }
+        files.sort()
+        // В инспекторе и в установщиках ожидаются и папки, и файлы.
+        let dirList = directories.filter { d in !files.contains(String(d.dropLast())) }.sorted()
+
+        let out = try OutputStream(url: destination)
+        var central: [CentralRecord] = []
+        var offset: UInt64 = 0
+        let timestamp = currentDosTime()
+
+        func writeEntry(path: String, data: Data, compress: Bool) throws {
+            let raw = [UInt8](data)
+            let crc = CRC32.compute(raw)
+            var method: UInt16 = 0
+            var payload = data
+            if compress && !data.isEmpty, let deflated = RawDeflate.compress(data), deflated.count < data.count {
+                method = 8
+                payload = deflated
+            }
+            let name = Array(path.utf8)
+            let flags: UInt16 = 0x0800 // имена в UTF-8
+            var header = Data()
+            header.appendLE32(0x0403_4b50)
+            header.appendLE16(20)
+            header.appendLE16(flags)
+            header.appendLE16(method)
+            header.appendLE16(timestamp.time)
+            header.appendLE16(timestamp.date)
+            header.appendLE32(crc)
+            header.appendLE32(UInt32(payload.count))
+            header.appendLE32(UInt32(data.count))
+            header.appendLE16(UInt16(name.count))
+            header.appendLE16(0)
+            header.append(contentsOf: name)
+            try out.write(header)
+            if !payload.isEmpty { try out.write(payload) }
+            central.append(CentralRecord(path: path, method: method, flags: flags, crc: crc,
+                                         compressedSize: UInt32(payload.count), uncompressedSize: UInt32(data.count),
+                                         offset: UInt32(offset), time: timestamp.time, date: timestamp.date))
+            offset += UInt64(header.count + payload.count)
+        }
+
+        for d in dirList {
+            try writeEntry(path: d, data: Data(), compress: false)
+        }
+        for f in files {
+            let url = directory.appendingPathComponent(f)
+            let data = try Data(contentsOf: url)
+            let ext = (f as NSString).pathExtension.lowercased()
+            try writeEntry(path: f, data: data, compress: !storeExtensions.contains(ext))
+        }
+
+        let cdStart = offset
+        var centralData = Data()
+        for record in central {
+            let name = Array(record.path.utf8)
+            centralData.appendLE32(0x0201_4b50)
+            centralData.appendLE16(20)
+            centralData.appendLE16(20)
+            centralData.appendLE16(record.flags)
+            centralData.appendLE16(record.method)
+            centralData.appendLE16(record.time)
+            centralData.appendLE16(record.date)
+            centralData.appendLE32(record.crc)
+            centralData.appendLE32(record.compressedSize)
+            centralData.appendLE32(record.uncompressedSize)
+            centralData.appendLE16(UInt16(name.count))
+            centralData.appendLE16(0)
+            centralData.appendLE16(0)
+            centralData.appendLE16(0)
+            centralData.appendLE16(0)
+            centralData.appendLE32(0)
+            centralData.appendLE32(record.offset)
+            centralData.append(contentsOf: name)
+        }
+        try out.write(centralData)
+
+        var eocd = Data()
+        eocd.appendLE32(0x0605_4b50)
+        eocd.appendLE16(0)
+        eocd.appendLE16(0)
+        eocd.appendLE16(UInt16(central.count))
+        eocd.appendLE16(UInt16(central.count))
+        eocd.appendLE32(UInt32(centralData.count))
+        eocd.appendLE32(UInt32(cdStart))
+        eocd.appendLE16(0)
+        try out.write(eocd)
+        try out.close()
+    }
+
+    private struct CentralRecord {
+        let path: String
+        let method: UInt16
+        let flags: UInt16
+        let crc: UInt32
+        let compressedSize: UInt32
+        let uncompressedSize: UInt32
+        let offset: UInt32
+        let time: UInt16
+        let date: UInt16
+    }
+
+    private static func currentDosTime() -> (time: UInt16, date: UInt16) {
+        let comps = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day, .hour, .minute, .second], from: Date())
+        let year = max(1980, comps.year ?? 2024)
+        let date = UInt16(((year - 1980) << 9) | ((comps.month ?? 1) << 5) | (comps.day ?? 1))
+        let time = UInt16(((comps.hour ?? 0) << 11) | ((comps.minute ?? 0) << 5) | ((comps.second ?? 0) / 2))
+        return (time, date)
+    }
+}
+
+private extension Data {
+    mutating func appendLE16(_ value: UInt16) {
+        append(UInt8(value & 0xFF))
+        append(UInt8((value >> 8) & 0xFF))
+    }
+
+    mutating func appendLE32(_ value: UInt32) {
+        append(UInt8(value & 0xFF))
+        append(UInt8((value >> 8) & 0xFF))
+        append(UInt8((value >> 16) & 0xFF))
+        append(UInt8((value >> 24) & 0xFF))
+    }
+}
+
+/// Потоковая запись в файл через FileHandle.
+private final class OutputStream {
+    private let handle: FileHandle
+    private var buffer = Data()
+
+    init(url: URL) throws {
+        let fm = FileManager.default
+        try? fm.removeItem(at: url)
+        fm.createFile(atPath: url.path, contents: nil)
+        handle = try FileHandle(forWritingTo: url)
+    }
+
+    func write(_ data: Data) throws {
+        buffer.append(data)
+        if buffer.count > 4 * 1024 * 1024 {
+            try flush()
+        }
+    }
+
+    func flush() throws {
+        guard !buffer.isEmpty else { return }
+        try handle.write(contentsOf: buffer)
+        buffer.removeAll(keepingCapacity: true)
+    }
+
+    func close() throws {
+        try flush()
+        try handle.close()
+    }
+}

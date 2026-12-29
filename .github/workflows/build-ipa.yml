@@ -1,0 +1,90 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch: {}
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcodebuild -showsdks || true
+          xcodebuild -list -project "Tendies Maker.xcodeproj" || true
+
+      - name: Build (unsigned, iphoneos)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project "Tendies Maker.xcodeproj" \
+            -scheme "Tendies Maker" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log | grep -E "error:|warning: .*(Tendies|deprecat)|BUILD|Compiling|Linking|Signing" | tail -n 120
+
+      - name: Package IPA
+        run: |
+          set -e
+          PRODUCTS="build/Build/Products/Release-iphoneos"
+          ls -la "$PRODUCTS"
+          APP="$PRODUCTS/Tendies Maker.app"
+          test -d "$APP"
+          mkdir -p dist/Payload
+          rm -rf dist/Payload
+          mkdir -p dist/Payload
+          cp -R "$APP" dist/Payload/
+          # Ad-hoc подпись: установщики (AltStore/ESign/Feather) всё равно переподпишут.
+          codesign --force --deep --sign - "dist/Payload/Tendies Maker.app" || true
+          cd dist
+          zip -qry "TendiesMaker-unsigned.ipa" Payload
+          ls -la
+          shasum -a 256 "TendiesMaker-unsigned.ipa" | tee checksum.txt
+          du -h "TendiesMaker-unsigned.ipa"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TendiesMaker-unsigned-ipa
+          path: |
+            dist/TendiesMaker-unsigned.ipa
+            dist/checksum.txt
+
+      - name: Upload to temp file host
+        run: |
+          FILE="dist/TendiesMaker-unsigned.ipa"
+          SIZE=$(stat -f%z "$FILE")
+          echo "IPA size: $SIZE bytes"
+
+          echo "--- tmpfiles.org ---"
+          RESP=$(curl -sS --max-time 180 -F "file=@${FILE}" https://tmpfiles.org/api/v1/upload 2>&1 || true)
+          echo "$RESP" | head -c 600; echo
+          TMP_URL=$(echo "$RESP" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+          TMP_DL=""
+          if [ -n "$TMP_URL" ]; then
+            TMP_DL=$(echo "$TMP_URL" | sed 's#https://tmpfiles.org/#https://tmpfiles.org/dl/#')
+          fi
+
+          echo "--- 0x0.st ---"
+          ZERO_URL=$(curl -sS --max-time 180 -A "Mozilla/5.0 (TendiesMakerCI)" -F "file=@${FILE}" https://0x0.st 2>&1 || true)
+          echo "$ZERO_URL" | head -c 300; echo
+
+          echo "--- litterbox.catbox.moe (72h) ---"
+          LITTER_URL=$(curl -sS --max-time 180 -F "reqtype=fileupload" -F "time=72h" -F "fileToUpload=@${FILE}" https://litterbox.catbox.moe/resources/internals/api.php 2>&1 || true)
+          echo "$LITTER_URL" | head -c 300; echo
+
+          echo "===IPA_URLS_BEGIN==="
+          echo "TMPFILES=$TMP_DL"
+          echo "ZEROXZERO=$ZERO_URL"
+          echo "LITTERBOX=$LITTER_URL"
+          echo "===IPA_URLS_END==="
