@@ -167,6 +167,7 @@ struct ApplySheet: View {
     @State private var lastInstall: PosterBoardWriter.LastInstall?
     @State private var openNote: String?
     @State private var crashText: String?
+    @State private var lastAttempt: [String] = []
 
     var body: some View {
         NavigationStack {
@@ -196,6 +197,28 @@ struct ApplySheet: View {
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    } else if !lastAttempt.isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Журнал прошлой попытки")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Palette.amber)
+                                Spacer()
+                                Button("Скрыть") {
+                                    ApplyLog.clear()
+                                    lastAttempt = []
+                                }
+                                .font(.caption2)
+                            }
+                            ForEach(Array(lastAttempt.enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -294,6 +317,7 @@ struct ApplySheet: View {
             .onAppear {
                 lastInstall = PosterBoardWriter.lastInstall
                 crashText = ApplyLog.crashLogText
+                lastAttempt = crashText == nil ? ApplyLog.interruptedAttemptLines : []
             }
         }
     }
@@ -304,6 +328,7 @@ struct ApplySheet: View {
         isApplying = true
         log = []
         result = nil
+        lastAttempt = []
         let box = ApplyLogBox()
         Task { @MainActor in
             // Даём SwiftUI показать «Записываем…», затем всё синхронно в главном потоке —

@@ -75,6 +75,21 @@ enum ApplyLog {
         if let url = logURL { try? FileManager.default.removeItem(at: url) }
     }
 
+    /// Строки применения, начатого после последнего запуска приложения и не доведённого до конца
+    /// (приложение убили без сигнала — например, из-за нехватки памяти).
+    static var interruptedAttemptLines: [String] {
+        guard let url = logURL, let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        let lines = text.split(separator: "\n").map(String.init)
+        guard let marker = lines.lastIndex(where: { $0.contains("--- запуск приложения ---") }) else { return [] }
+        let after = Array(lines.suffix(from: lines.index(after: marker)))
+        guard !after.isEmpty else { return [] }
+        if after.contains(where: { $0.contains("Записано дескрипторов") || $0.contains("отмена установки") }) {
+            return []
+        }
+        guard after.contains(where: { $0.contains("Распаковываем") || $0.contains("Файл:") || $0.contains("hotd0g:") }) else { return [] }
+        return Array(after.suffix(16))
+    }
+
     /// Текст последнего падения из Documents/crash.log, если он есть.
     static var crashLogText: String? {
         let url = crashLogURL
