@@ -6,3 +6,4 @@
 //
 
 #import "Services/Hotd0g/Hotd0gShim.h"
+#import "Services/Hotd0g/Hotd0gSafe.h"

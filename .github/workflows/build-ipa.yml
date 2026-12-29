@@ -93,7 +93,7 @@ jobs:
             dist/TendiesMaker-unsigned.ipa
             dist/checksum.txt
 
-      - name: Publish release and temp links
+      - name: Upload to temp hosts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -102,15 +102,7 @@ jobs:
           SHA=$(shasum -a 256 "$FILE" | awk '{print $1}')
           echo "IPA size: $SIZE bytes, sha256: $SHA"
 
-          # 1) GitHub Release — постоянная ссылка на этот запуск
-          TAG="ipa-${GITHUB_RUN_NUMBER}"
-          gh release create "$TAG" "${FILE}#TendiesMaker-unsigned.ipa" \
-            --title "Tendies Maker unsigned IPA (build ${GITHUB_RUN_NUMBER})" \
-            --notes "Unsigned IPA для сайдлоада (AltStore, SideStore, ESign, Feather). SHA-256: ${SHA}" || true
-          RELEASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/TendiesMaker-unsigned.ipa"
-          echo "::notice title=IPA_RELEASE_URL::${RELEASE_URL}"
-
-          # 2) tmpfiles.org
+          # tmpfiles.org
           RESP=$(curl -sS --max-time 150 -F "file=@${FILE}" https://tmpfiles.org/api/v1/upload 2>/dev/null || true)
           TMP_URL=$(printf '%s' "$RESP" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p' | head -n1)
           TMP_DL=""

@@ -42,6 +42,11 @@ enum PosterBoardWriter {
         }
     }
 
+    /// Открывает приложение PosterBoard (частный вызов LSApplicationWorkspace, безопасно).
+    static func openPosterBoard() -> Bool {
+        tm_open_app("com.apple.PosterBoard")
+    }
+
     // MARK: - Установка
 
     static func install(tendiesURL: URL, name: String, progress: (String) -> Void) -> InstallResult {

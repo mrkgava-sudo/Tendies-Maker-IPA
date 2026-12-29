@@ -48,7 +48,7 @@ final class Hotd0gBridge {
         lock.lock()
         defer { lock.unlock() }
         if connected { return (true, "уже подключено") }
-        let r = dict(hd_connect())
+        let r = dict(hd_safe_connect())
         let ok = flag(r["ok"])
         if ok { connected = true }
         return (ok, text(r["control"]) ?? text(r["error"]) ?? "нет ответа")
@@ -58,10 +58,13 @@ final class Hotd0gBridge {
     func grantContainers() -> (ok: Bool, detail: String) {
         let c = connect()
         guard c.ok else { return (false, "siriactionsd недоступен: \(c.detail)") }
-        let r = dict(hd_photos_grant(Self.containersRoot))
+        let r = dict(hd_safe_photos_grant(Self.containersRoot))
         if flag(r["ok"]) { return (true, "PhotosFileProvider") }
-        let g = dict(hd_grant(Self.containersRoot))
+        let g = dict(hd_safe_photos_grant(Self.containersRoot))
         if flag(g["ok"]) { return (true, "bookmark grant") }
+        if let err = text(r["error"]), err.contains("NSException") || err.contains("exception:") {
+            return (false, err)
+        }
         return (false, text(r["error"]) ?? text(g["error"]) ?? "доступ не выдан")
     }
 
@@ -69,13 +72,13 @@ final class Hotd0gBridge {
     func grantLibrary() -> (ok: Bool, detail: String) {
         let c = connect()
         guard c.ok else { return (false, "siriactionsd недоступен: \(c.detail)") }
-        let r = dict(hd_fid_grant(Self.libraryRoot))
+        let r = dict(hd_safe_fid_grant(Self.libraryRoot))
         if flag(r["ok"]) { return (true, "LocalStorage fid=") }
         return (false, text(r["error"]) ?? text(r["detail"]) ?? "доступ не выдан")
     }
 
     func status(of path: String) -> (exists: Bool, readable: Bool, writable: Bool) {
-        let r = dict(hd_status(path))
+        let r = dict(hd_safe_status(path))
         return (flag(r["exists"]), flag(r["readable"]), flag(r["writable"]))
     }
 }
