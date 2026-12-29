@@ -135,15 +135,15 @@ enum PosterBoardWriter {
         step("Распаковываем .tendies…")
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("tendies-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: tempRoot) }
-        let extracted: [String]
+        let unpacked: (entries: Int, written: [String])
         do {
-            extracted = try extract(tendiesURL, to: tempRoot)
+            unpacked = try extract(tendiesURL, to: tempRoot)
         } catch {
             return InstallResult(ok: false,
                                  message: "Не удалось распаковать .tendies: \(error.localizedDescription)",
                                  installedPath: nil)
         }
-        step("Распаковано файлов: \(extracted.count)")
+        step("Записей в архиве: \(unpacked.entries), распаковано файлов: \(unpacked.written.count)")
 
         let descriptors = normalize(findDescriptors(in: tempRoot))
         let descriptorCount = descriptors.values.reduce(0) { $0 + $1.count }
@@ -152,7 +152,7 @@ enum PosterBoardWriter {
         guard descriptorCount > 0 else {
             let d = ZipArchive.diagnose(url: tendiesURL)
             var lines: [String] = ["В архиве нет дескрипторов (папка descriptors/)."]
-            lines.append("файл \(d.size) Б · распаковано \(extracted.count) · записей \(d.parsedEntries)")
+            lines.append("файл \(d.size) Б · распаковано \(unpacked.written.count) · записей \(d.parsedEntries)")
             lines.append("начало \(d.headHex) · конец \(d.tailHex)")
             lines.append("EOCD @\(d.eocdOffset): всего \(d.totalField), CD @\(d.cdOffsetField)/\(d.cdSizeField)\(d.zip64 ? " zip64" : "")")
             if !d.sample.isEmpty {
@@ -349,7 +349,7 @@ enum PosterBoardWriter {
 
     // MARK: - Архив
 
-    private static func extract(_ archiveURL: URL, to destination: URL) throws -> [String] {
+    private static func extract(_ archiveURL: URL, to destination: URL) throws -> (entries: Int, written: [String]) {
         let fm = FileManager.default
         let archive = try ZipArchive(url: archiveURL)
         ApplyLog.add("записей в архиве: \(archive.entries.count)")
@@ -368,7 +368,7 @@ enum PosterBoardWriter {
             written.append(entry.path)
         }
         ApplyLog.add("распаковано файлов: \(written.count)")
-        return written
+        return (archive.entries.count, written)
     }
 
     // MARK: - Поиск дескрипторов в архиве
@@ -437,8 +437,18 @@ enum PosterBoardWriter {
     }
 
     private static func isDescriptor(_ dir: URL) -> Bool {
-        let child = dir.appendingPathComponent("com.apple.posterkit.provider.descriptor.identifier")
-        return FileManager.default.fileExists(atPath: child.path)
+        let fm = FileManager.default
+        // Основной признак дескриптора PosterBoard — identifier-файл; у части сборщиков
+        // его нет, поэтому смотрим и на структуру versions/1/contents и Wallpaper.plist.
+        let markers = [
+            "com.apple.posterkit.provider.descriptor.identifier",
+            "versions/1/contents",
+            "Wallpaper.plist",
+        ]
+        for marker in markers {
+            if fm.fileExists(atPath: dir.appendingPathComponent(marker).path) { return true }
+        }
+        return false
     }
 
     /// Убирает повторы и вложенные папки из найденных дескрипторов.

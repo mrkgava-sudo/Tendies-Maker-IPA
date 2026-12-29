@@ -248,7 +248,62 @@ struct ZipArchive {
             }
             candidate -= 1
         }
-        return []
+        // Каталог так и не прочитался — идём по локальным заголовкам записей с начала файла.
+        return scanLocalHeaders(bytes)
+    }
+
+    /// Аварийное чтение ZIP: по локальным заголовкам (PK\x03\x04) с начала файла.
+    private static func scanLocalHeaders(_ bytes: [UInt8]) -> [ZipEntry] {
+        var result: [ZipEntry] = []
+        let count = bytes.count
+        var i = 0
+        while i + 30 <= count, result.count < 100_000 {
+            guard bytes[i] == 0x50, bytes[i + 1] == 0x4b, bytes[i + 2] == 0x03, bytes[i + 3] == 0x04 else {
+                i += 1
+                continue
+            }
+            let flags = Int(bytes[i + 6]) | (Int(bytes[i + 7]) << 8)
+            let method = Int(bytes[i + 8]) | (Int(bytes[i + 9]) << 8)
+            var compSize = Int(bytes[i + 18]) | (Int(bytes[i + 19]) << 8) | (Int(bytes[i + 20]) << 16) | (Int(bytes[i + 21]) << 24)
+            let uncompSize = Int(bytes[i + 22]) | (Int(bytes[i + 23]) << 8) | (Int(bytes[i + 24]) << 16) | (Int(bytes[i + 25]) << 24)
+            let nameLen = Int(bytes[i + 26]) | (Int(bytes[i + 27]) << 8)
+            let extraLen = Int(bytes[i + 28]) | (Int(bytes[i + 29]) << 8)
+            let nameStart = i + 30
+            guard nameLen > 0, nameStart + nameLen <= count else {
+                i += 1
+                continue
+            }
+            let nameBytes = Array(bytes[nameStart..<(nameStart + nameLen)])
+            var name = String(decoding: nameBytes, as: UTF8.self)
+            if name.contains("\\") { name = name.replacingOccurrences(of: "\\", with: "/") }
+            let dataStart = nameStart + nameLen + extraLen
+            guard dataStart <= count else {
+                i += 1
+                continue
+            }
+            if (flags & 0x08) != 0 || compSize == 0 {
+                // Размер в локальном заголовке не записан (data descriptor) — границу ищем по следующей записи.
+                var next = dataStart
+                while next + 4 <= count {
+                    if bytes[next] == 0x50, bytes[next + 1] == 0x4b,
+                       bytes[next + 2] == 0x03 || bytes[next + 2] == 0x01 || bytes[next + 2] == 0x05 {
+                        break
+                    }
+                    next += 1
+                }
+                compSize = next - dataStart
+            }
+            result.append(ZipEntry(path: name,
+                                   method: UInt16(method),
+                                   uncompressedSize: uncompSize,
+                                   compressedSize: compSize,
+                                   crc32: 0,
+                                   localHeaderOffset: i,
+                                   isDirectory: name.hasSuffix("/")))
+            i = dataStart + max(compSize, 0)
+            if compSize <= 0 { i = dataStart + 1 }
+        }
+        return result
     }
 
     // MARK: Диагностика
