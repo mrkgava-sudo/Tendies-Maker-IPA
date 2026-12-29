@@ -3,6 +3,7 @@
 //  Tendies Maker
 //
 //  Карточка готового .tendies: превью, характеристики, «Поделиться» и «Применить».
+//  Применение — через hotd0g прямо на устройстве (PosterBoardWriter).
 //
 
 import SwiftUI
@@ -120,6 +121,21 @@ struct TendieDetailView: View {
                     }
 
                     VStack(spacing: 10) {
+                        Button {
+                            appState.applyTendie = item
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "wand.and.rays")
+                                Text("Применить на iPhone")
+                                    .fontWeight(.semibold)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 15)
+                            .background(Palette.accent, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+
                         ShareLink(item: library.fileURL(for: item)) {
                             HStack(spacing: 8) {
                                 Image(systemName: "square.and.arrow.up")
@@ -128,24 +144,9 @@ struct TendieDetailView: View {
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 14)
-                            .background(Palette.accent, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .foregroundStyle(.white)
-                        }
-
-                        Button {
-                            appState.applyTendie = item
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "wand.and.rays")
-                                Text("Как применить")
-                                    .fontWeight(.semibold)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 14)
                             .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                             .foregroundStyle(.primary)
                         }
-                        .buttonStyle(.plain)
                     }
 
                     Button(role: .destructive) {
@@ -182,6 +183,23 @@ struct TendieDetailView: View {
 
 // MARK: - Как применить
 
+final class ApplyLogBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+
+    func add(_ line: String) {
+        lock.lock()
+        lines.append(line)
+        lock.unlock()
+    }
+
+    func snapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return lines
+    }
+}
+
 struct ApplySheet: View {
     @EnvironmentObject var appState: AppState
     @EnvironmentObject var library: TendieLibrary
@@ -190,8 +208,10 @@ struct ApplySheet: View {
 
     let tendie: SavedTendie
 
-    @State private var isWriting = false
-    @State private var writeResult: PosterBoardWriter.WriteResult?
+    @State private var isApplying = false
+    @State private var log: [String] = []
+    @State private var result: PosterBoardWriter.InstallResult?
+    @State private var lastInstall: PosterBoardWriter.LastInstall?
 
     var body: some View {
         NavigationStack {
@@ -212,9 +232,11 @@ struct ApplySheet: View {
                         }
                     }
 
+                    applyNowCard
+
                     GuideCard(
-                        title: "Способ 1. Nugget на компьютере",
-                        subtitle: "Работает на iOS 17.0 – 26.x, нужен USB-кабель",
+                        title: "Запасной способ: Nugget на компьютере",
+                        subtitle: "iOS 17.0 – 26.x, нужен USB-кабель",
                         icon: "desktopcomputer",
                         tint: Palette.cyan,
                         steps: [
@@ -228,67 +250,19 @@ struct ApplySheet: View {
                     )
 
                     GuideCard(
-                        title: "Способ 2. Прямо на iPhone",
-                        subtitle: "AirCard-iOS, TendiesWallpaper IPA, Samae и другие",
+                        title: "Запасной способ: приложения на iPhone",
+                        subtitle: "AirCard-iOS, TendiesWallpaper IPA, Samae",
                         icon: "iphone",
                         tint: Palette.pink,
                         steps: [
-                            "Установите один из инструментов (AirCard-iOS, TendiesWallpaper IPA, Samae) — они пишут .tendies прямо в PosterBoard.",
-                            "На iOS 18–26 некоторым из них нужен pairing-файл: импортируйте его во вкладке «Pairing».",
+                            "Установите один из инструментов (AirCard-iOS, TendiesWallpaper IPA, Samae) — они тоже пишут .tendies в PosterBoard.",
+                            "На iOS 18–26 некоторым из них нужен pairing-файл: импортируйте его во вкладке «Pairing» (или спарьте телефон на iOS 27+).",
                             "Откройте .tendies в приложении-инструменте (или импортируйте файл из Files → Tendies Maker).",
-                            "Нажмите Apply / Write, при необходимости сделайте respring и выберите обои в редакторе."
+                            "Нажмите Apply / Write и выберите обои в редакторе."
                         ],
                         linkTitle: "TendiesWallpaper IPA",
                         linkURL: "https://tendieswallpaper.com/application/tendieswallpaper-ipa"
                     )
-
-                    GlassCard {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 12) {
-                                IconTile(systemName: "bolt.fill", tint: Palette.amber, size: 38)
-                                SectionHeader(title: "Способ 3. Прямая запись в PosterBoard",
-                                              subtitle: "Экспериментально: сработает, только если приложению доступны чужие контейнеры")
-                            }
-                            Text("Приложение попробует найти контейнер PosterBoard и скопировать туда дескрипторы .tendies. В обычной песочнице доступ к чужим контейнерам закрыт — тогда используйте способы 1 или 2.")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                            Button {
-                                isWriting = true
-                                Task {
-                                    let url = library.fileURL(for: tendie)
-                                    let result = await Task.detached(priority: .userInitiated) {
-                                        PosterBoardWriter.attemptInstall(tendiesURL: url)
-                                    }.value
-                                    await MainActor.run {
-                                        writeResult = result
-                                        isWriting = false
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    if isWriting { ProgressView().tint(.white) }
-                                    Text(isWriting ? "Пишем…" : "Попробовать записать")
-                                        .fontWeight(.semibold)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
-                                .background(Palette.amber.opacity(0.9), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                .foregroundStyle(.black)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(isWriting)
-
-                            if let writeResult {
-                                HStack(alignment: .top, spacing: 8) {
-                                    Image(systemName: writeResult.ok ? "checkmark.circle.fill" : "info.circle.fill")
-                                        .foregroundStyle(writeResult.ok ? Palette.green : Palette.amber)
-                                    Text(writeResult.message)
-                                        .font(.footnote)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                        }
-                    }
 
                     GlassCard {
                         VStack(alignment: .leading, spacing: 8) {
@@ -297,12 +271,13 @@ struct ApplySheet: View {
                                     value: "Изменения PosterBoard обратимы, но восстановление из копии — самый надёжный путь назад.",
                                     tint: Palette.amber)
                             InfoRow(icon: "checkmark.seal", title: "Pairing-файлов в хранилище: \(pairing.records.count)",
-                                    value: pairing.records.isEmpty ? "Некоторым инструментам на iOS 18–26 он нужен — импортируйте его во вкладке «Pairing»." : "Файлы готовы к использованию инструментами на устройстве.",
+                                    value: pairing.records.isEmpty ? "На iOS 27+ спарьте телефон во вкладке «Pairing» за минуту без компьютера." : "Файлы готовы к использованию инструментами на устройстве.",
                                     tint: Palette.cyan)
                         }
                     }
                 }
                 .padding(20)
+                .padding(.bottom, 20)
             }
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("Применить .tendies")
@@ -313,6 +288,125 @@ struct ApplySheet: View {
                         .fontWeight(.semibold)
                 }
             }
+            .onAppear { lastInstall = PosterBoardWriter.lastInstall }
+        }
+    }
+
+    private var applyNowCard: some View {
+        GlassCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    IconTile(systemName: "wand.and.rays", tint: Palette.accent, size: 40)
+                    SectionHeader(title: "Применить сейчас",
+                                  subtitle: "Запись в PosterBoard через hotd0g · iOS 15–27.3 · без компьютера")
+                }
+                Text("Приложение использует песочницу-побег hotd0g: находит контейнер PosterBoard на этом iPhone и копирует туда дескрипторы .tendies. Ничего не отправляется в сеть, старая установка запоминается для отката.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
+                Button {
+                    apply()
+                } label: {
+                    HStack(spacing: 8) {
+                        if isApplying {
+                            ProgressView().tint(.white)
+                        } else {
+                            Image(systemName: "bolt.fill")
+                        }
+                        Text(isApplying ? "Применяем…" : "Применить на этом iPhone")
+                            .fontWeight(.semibold)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background(Palette.accent, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+                .disabled(isApplying)
+
+                if !log.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(log.enumerated()), id: \.offset) { _, line in
+                            HStack(alignment: .top, spacing: 6) {
+                                Text("›").foregroundStyle(Palette.cyan)
+                                Text(line)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                if let result {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: result.ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(result.ok ? Palette.green : Palette.amber)
+                        Text(result.message)
+                            .font(.footnote)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                if let last = lastInstall, !isApplying {
+                    Button(role: .destructive) {
+                        undo()
+                    } label: {
+                        Label("Отменить последнюю установку («\(last.name)»)", systemImage: "arrow.uturn.backward")
+                            .font(.footnote.weight(.semibold))
+                    }
+                }
+            }
+        }
+    }
+
+    private func apply() {
+        let fileURL = library.fileURL(for: tendie)
+        let name = tendie.name
+        isApplying = true
+        log = []
+        result = nil
+        let box = ApplyLogBox()
+        Task {
+            let refresher = Task { @MainActor in
+                while !Task.isCancelled {
+                    log = box.snapshot()
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                }
+            }
+            let res: PosterBoardWriter.InstallResult = await withCheckedContinuation { cont in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let r = PosterBoardWriter.install(tendiesURL: fileURL, name: name) { line in
+                        box.add(line)
+                    }
+                    cont.resume(returning: r)
+                }
+            }
+            refresher.cancel()
+            log = box.snapshot()
+            result = res
+            lastInstall = PosterBoardWriter.lastInstall
+            isApplying = false
+            appState.showBanner(res.ok ? .success("Обои установлены") : .error("Не удалось применить"))
+        }
+    }
+
+    private func undo() {
+        isApplying = true
+        result = nil
+        Task {
+            let res: PosterBoardWriter.InstallResult = await withCheckedContinuation { cont in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    cont.resume(returning: PosterBoardWriter.undoLastInstall())
+                }
+            }
+            result = res
+            lastInstall = PosterBoardWriter.lastInstall
+            isApplying = false
+            appState.showBanner(res.ok ? .success("Установка отменена") : .error("Не удалось отменить"))
         }
     }
 }

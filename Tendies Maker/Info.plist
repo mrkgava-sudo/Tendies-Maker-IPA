@@ -22,6 +22,16 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Tendies Maker использует локальную сеть, чтобы спарить iPhone с самим собой (iOS 27+) и получить pairing-файл без компьютера.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_remotepairing-pairable-host._tcp</string>
+	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

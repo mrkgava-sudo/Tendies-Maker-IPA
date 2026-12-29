@@ -11,7 +11,7 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @StateObject private var appState = AppState()
     @StateObject private var library = TendieLibrary()
-    @StateObject private var pairing = PairingStore()
+    @StateObject private var pairing = PairingStore.shared
     @StateObject private var remote = RemoteLibrary()
 
     var body: some View {

@@ -11,7 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-15-intel
-    timeout-minutes: 45
+    timeout-minutes: 150
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -20,7 +20,40 @@ jobs:
         run: |
           sw_vers
           xcodebuild -version
+          command -v cargo && cargo --version || echo "cargo not on PATH"
           xcodebuild -list -project "Tendies Maker.xcodeproj" || true
+
+      - name: Restore Rust build cache (SideInstaller FFI)
+        uses: actions/cache@v4
+        with:
+          path: |
+            .rust-build/target
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: si-rust-v273-1
+
+      - name: Build SideInstaller FFI (RPPairing host + loopback)
+        run: |
+          set -o pipefail
+          mkdir -p .rust-build vendor/sideinstaller-ffi/include
+          curl -fsSL -o .rust-build/si.tar.gz https://github.com/FrizzleM/SideInstaller/archive/refs/tags/v2.7.3.tar.gz
+          tar -xzf .rust-build/si.tar.gz -C .rust-build
+          if ! command -v cargo >/dev/null; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup target add aarch64-apple-ios || true
+          cd .rust-build/SideInstaller-2.7.3/rust-core
+          export IPHONEOS_DEPLOYMENT_TARGET=17.0
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/.rust-build/target"
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build"
+          cargo build --release --target aarch64-apple-ios 2>&1 | tail -n 40
+          cd "$GITHUB_WORKSPACE"
+          cp .rust-build/target/aarch64-apple-ios/release/libsideinstaller_ffi.a vendor/sideinstaller-ffi/
+          cp .rust-build/SideInstaller-2.7.3/rust-core/include/sideinstaller.h vendor/sideinstaller-ffi/include/
+          cp .rust-build/SideInstaller-2.7.3/rust-core/include/idevice.h vendor/sideinstaller-ffi/include/
+          cp .rust-build/SideInstaller-2.7.3/rust-core/include/module.modulemap vendor/sideinstaller-ffi/include/
+          ls -la vendor/sideinstaller-ffi vendor/sideinstaller-ffi/include
 
       - name: Build (unsigned, iphoneos)
         run: |
@@ -84,14 +117,10 @@ jobs:
           if [ -n "$TMP_URL" ]; then TMP_DL=$(printf '%s' "$TMP_URL" | sed 's#https://tmpfiles.org/#https://tmpfiles.org/dl/#'); fi
           echo "::notice title=IPA_URL_TMPFILES::${TMP_DL}"
 
-          # 3) 0x0.st
-          ZERO=$(curl -sS --max-time 150 -A "TendiesMakerCI/1.0" -F "file=@${FILE}" https://0x0.st 2>/dev/null | tr -d '\r' | tail -n1 || true)
-          echo "::notice title=IPA_URL_0X0::${ZERO}"
+          # 3) uguu.se (3 часа)
+          UGUU=$(curl -sS --max-time 150 -F "files[]=@${FILE}" "https://uguu.se/upload?output=text" 2>/dev/null | tr -d '\r' | tail -n1 || true)
+          echo "::notice title=IPA_URL_UGUU::${UGUU}"
 
           # 4) litterbox.catbox.moe (72 часа)
           LIT=$(curl -sS --max-time 150 -F "reqtype=fileupload" -F "time=72h" -F "fileToUpload=@${FILE}" https://litterbox.catbox.moe/resources/internals/api.php 2>/dev/null | tr -d '\r' | tail -n1 || true)
           echo "::notice title=IPA_URL_LITTERBOX::${LIT}"
-
-          # 5) uguu.se (3 часа)
-          UGUU=$(curl -sS --max-time 150 -F "files[]=@${FILE}" "https://uguu.se/upload?output=text" 2>/dev/null | tr -d '\r' | tail -n1 || true)
-          echo "::notice title=IPA_URL_UGUU::${UGUU}"
