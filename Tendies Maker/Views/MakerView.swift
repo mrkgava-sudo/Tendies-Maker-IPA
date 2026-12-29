@@ -60,6 +60,7 @@ struct MakerView: View {
     @State private var maxFrames: Int = 240
     @State private var quality: Double = 0.6
     @State private var loop = true
+    @State private var transition: TendieTransition = .zoom
 
     @State private var isBuilding = false
     @State private var buildProgress: Double = 0
@@ -341,6 +342,12 @@ struct MakerView: View {
                 }
                 .tint(Palette.accent)
 
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Переход Lock → Дом").font(.caption).foregroundStyle(.secondary)
+                    OptionSelector(options: TendieTransition.allCases, title: { $0.title }, selection: $transition)
+                    Text(transition.detail).font(.caption2).foregroundStyle(.secondary)
+                }
+
                 if videoInfo != nil {
                     HStack(spacing: 8) {
                         Image(systemName: "info.circle.fill").foregroundStyle(Palette.cyan)
@@ -458,6 +465,7 @@ struct MakerView: View {
         options.aspect = aspect
         options.quality = quality
         options.loop = loop
+        options.transition = transition
         options.deviceClass = res.deviceClass
 
         isBuilding = true

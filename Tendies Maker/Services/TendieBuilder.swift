@@ -45,6 +45,55 @@ enum TendieAspectMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum TendieTransition: String, CaseIterable, Identifiable {
+    case zoom
+    case spring
+    case smooth
+    case none
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .zoom: return "Масштаб"
+        case .spring: return "Пружина"
+        case .smooth: return "Плавно"
+        case .none: return "Нет"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .zoom: return "При разблокировке обои плавно приближаются — как в iOS"
+        case .spring: return "Лёгкая пружина при переходе на домашний экран"
+        case .smooth: return "Обычная плавная анимация"
+        case .none: return "Без анимации между экранами"
+        }
+    }
+
+    var unlockScale: Double? {
+        switch self {
+        case .zoom: return 1.10
+        case .spring: return 1.05
+        case .smooth: return 1.06
+        case .none: return nil
+        }
+    }
+
+    func animationXML(keyPath: String) -> String {
+        switch self {
+        case .zoom:
+            return "<animation type=\"CASpringAnimation\" damping=\"28\" mass=\"2\" stiffness=\"300\" velocity=\"0\" mica_autorecalculatesDuration=\"1\" keyPath=\"\(keyPath)\" duration=\"0.8\" fillMode=\"backwards\"/>"
+        case .spring:
+            return "<animation type=\"CASpringAnimation\" damping=\"50\" mass=\"2\" stiffness=\"300\" velocity=\"0\" mica_autorecalculatesDuration=\"1\" keyPath=\"\(keyPath)\" duration=\"0.8\" fillMode=\"backwards\"/>"
+        case .smooth:
+            return "<animation type=\"CABasicAnimation\" keyPath=\"\(keyPath)\" duration=\"0.6\" fillMode=\"backwards\"/>"
+        case .none:
+            return ""
+        }
+    }
+}
+
 struct TendieBuildOptions: Equatable {
     var name: String = "MyTendie"
     var pixelWidth: Int = 1179
@@ -55,6 +104,7 @@ struct TendieBuildOptions: Equatable {
     var aspect: TendieAspectMode = .cover
     var quality: Double = 0.6
     var loop: Bool = true
+    var transition: TendieTransition = .zoom
     var identifier: Int = Int.random(in: 10000...99999)
     var deviceClass: String = "iphone"
 }
@@ -216,7 +266,8 @@ enum TendieBuilder {
         progress(0.86, "Собираем CAML…")
         let clipDuration = Double(frames) / effectiveFPS
         let bgCaml = Caml.framesDocument(pointW: pointW, pointH: pointH,
-                                         frameAssets: frameAssets, duration: clipDuration, loop: options.loop)
+                                         frameAssets: frameAssets, duration: clipDuration, loop: options.loop,
+                                         transition: options.transition)
         try write(bgCaml, to: bgDir.appendingPathComponent("main.caml"))
         try write(Caml.indexXML(pointW: pointW, pointH: pointH), to: bgDir.appendingPathComponent("index.xml"))
         try write(Caml.assetManifest, to: bgDir.appendingPathComponent("assetManifest.caml"))
@@ -369,34 +420,48 @@ enum Caml {
         return "  <CALayer allowsEdgeAntialiasing=\"1\" allowsGroupOpacity=\"1\" bounds=\"0 0 \(w) \(h)\" contentsFormat=\"RGBA8\" cornerCurve=\"circular\" geometryFlipped=\"1\" hidden=\"0\" name=\"Root Layer\" position=\"\(cx) \(cy)\">"
     }
 
-    private static func rootFooter() -> [String] {
+    private static func rootFooter(transition: TendieTransition = .none) -> [String] {
         var o: [String] = []
+        let keyPath = "transform.scale.xy"
+        let scale = transition.unlockScale
         o.append("    <scriptComponents/>")
         o.append("    <states>")
         for state in ["Locked", "Unlock", "Sleep"] {
-            o.append("      <LKState name=\"\(state)\"><elements/></LKState>")
+            if let scale {
+                let value = state == "Unlock" ? scale : 1.0
+                o.append("      <LKState name=\"\(state)\"><elements><LKStateSetValue targetId=\"#1\" keyPath=\"\(keyPath)\"><value type=\"real\" value=\"\(fmt(value))\"/></LKStateSetValue></elements></LKState>")
+            } else {
+                o.append("      <LKState name=\"\(state)\"><elements/></LKState>")
+            }
         }
         o.append("    </states>")
         o.append("    <stateTransitions>")
         let pairs = [("*", "Unlock"), ("Unlock", "*"), ("*", "Locked"), ("Locked", "*"), ("*", "Sleep"), ("Sleep", "*")]
         for (from, to) in pairs {
-            o.append("      <LKStateTransition fromState=\"\(from)\" toState=\"\(to)\"><elements/></LKStateTransition>")
+            if scale != nil {
+                let anim = transition.animationXML(keyPath: keyPath)
+                o.append("      <LKStateTransition fromState=\"\(from)\" toState=\"\(to)\"><elements><LKStateTransitionElement key=\"\(keyPath)\" targetId=\"#1\">\(anim)</LKStateTransitionElement></elements></LKStateTransition>")
+            } else {
+                o.append("      <LKStateTransition fromState=\"\(from)\" toState=\"\(to)\"><elements/></LKStateTransition>")
+            }
         }
         o.append("    </stateTransitions>")
         return o
     }
 
     /// Документ Background: один слой с последовательностью кадров (keyPath = contents).
-    static func framesDocument(pointW: Int, pointH: Int, frameAssets: [String], duration: Double, loop: Bool) -> String {
+    static func framesDocument(pointW: Int, pointH: Int, frameAssets: [String], duration: Double, loop: Bool,
+                               transition: TendieTransition = .none) -> String {
         let w = fmt(Double(pointW)), h = fmt(Double(pointH))
         let cx = fmt(Double(pointW) / 2), cy = fmt(Double(pointH) / 2)
+        let layerID = transition.unlockScale != nil ? " id=\"#1\"" : ""
         var o: [String] = []
         o.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
         o.append("")
         o.append("<caml xmlns=\"\(namespace)\">")
         o.append(rootOpen(pointW: pointW, pointH: pointH))
         o.append("    <sublayers>")
-        o.append("      <CALayer allowsEdgeAntialiasing=\"1\" allowsGroupOpacity=\"1\" bounds=\"0 0 \(w) \(h)\" contentsFormat=\"RGBA8\" cornerCurve=\"circular\" hidden=\"0\" name=\"Frame Sequence\" position=\"\(cx) \(cy)\">")
+        o.append("      <CALayer\(layerID) allowsEdgeAntialiasing=\"1\" allowsGroupOpacity=\"1\" bounds=\"0 0 \(w) \(h)\" contentsFormat=\"RGBA8\" cornerCurve=\"circular\" hidden=\"0\" name=\"Frame Sequence\" position=\"\(cx) \(cy)\">")
         if let first = frameAssets.first {
             o.append("        <contents type=\"CGImage\" src=\"\(first)\"/>")
         }
@@ -414,7 +479,7 @@ enum Caml {
         }
         o.append("      </CALayer>")
         o.append("    </sublayers>")
-        o += rootFooter()
+        o += rootFooter(transition: transition)
         o.append("  </CALayer>")
         o.append("</caml>")
         return o.joined(separator: "\n") + "\n"

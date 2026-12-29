@@ -236,9 +236,14 @@ struct PhoneFrame<Content: View>: View {
 
 struct RemoteWallpaperDetail: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject var library: TendieLibrary
+    @EnvironmentObject var appState: AppState
     let wallpaper: RemoteWallpaper
     var downloading: Bool = false
     var onDownload: () -> Void
+
+    @State private var applyingNow = false
+    @State private var applyState: String?
 
     var body: some View {
         NavigationStack {
@@ -308,14 +313,16 @@ struct RemoteWallpaperDetail: View {
 
                     VStack(spacing: 10) {
                         if wallpaper.downloadURL != nil {
-                            Button(action: onDownload) {
+                            Button {
+                                downloadAndApply()
+                            } label: {
                                 HStack(spacing: 8) {
-                                    if downloading {
+                                    if applyingNow {
                                         ProgressView().tint(.white)
                                     } else {
-                                        Image(systemName: "arrow.down.circle.fill")
+                                        Image(systemName: "wand.and.rays")
                                     }
-                                    Text(downloading ? "Скачиваем…" : "Скачать .tendies")
+                                    Text(applyingNow ? "Применяем…" : "Скачать и применить")
                                         .fontWeight(.semibold)
                                 }
                                 .frame(maxWidth: .infinity)
@@ -324,7 +331,33 @@ struct RemoteWallpaperDetail: View {
                                 .foregroundStyle(.white)
                             }
                             .buttonStyle(.plain)
-                            .disabled(downloading)
+                            .disabled(applyingNow || downloading)
+
+                            Button(action: onDownload) {
+                                HStack(spacing: 8) {
+                                    if downloading {
+                                        ProgressView().tint(.primary)
+                                    } else {
+                                        Image(systemName: "arrow.down.circle")
+                                    }
+                                    Text(downloading ? "Скачиваем…" : "Только скачать в библиотеку")
+                                        .fontWeight(.medium)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 13)
+                                .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .foregroundStyle(.primary)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(downloading || applyingNow)
+
+                            if let applyState {
+                                Text(applyState)
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
                         } else {
                             HStack(spacing: 8) {
                                 Image(systemName: "info.circle.fill").foregroundStyle(Palette.cyan)
@@ -364,6 +397,47 @@ struct RemoteWallpaperDetail: View {
                         .fontWeight(.semibold)
                 }
             }
+        }
+    }
+
+    private func downloadAndApply() {
+        guard let url = wallpaper.downloadURL, !applyingNow else { return }
+        applyingNow = true
+        applyState = "Скачиваем…"
+        let title = wallpaper.title
+        Task {
+            do {
+                var request = URLRequest(url: url)
+                request.timeoutInterval = 120
+                let (data, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    throw URLError(.badServerResponse)
+                }
+                let tmp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("cat-\(UUID().uuidString).tendies")
+                try data.write(to: tmp)
+                let item = try await library.addFile(at: tmp, name: title, source: .downloaded,
+                                                     originURL: url.absoluteString, preview: nil)
+                applyState = "Записываем в ПостерБорд (hotd0g)…"
+                let fileURL = library.fileURL(for: item)
+                let name = item.name
+                let res: PosterBoardWriter.InstallResult = await withCheckedContinuation { cont in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        cont.resume(returning: PosterBoardWriter.install(tendiesURL: fileURL, name: name) { _ in })
+                    }
+                }
+                if res.ok {
+                    _ = PosterBoardWriter.openPosterBoard()
+                    applyState = "Готово: обои записаны. Перезагрузите iPhone и выберите их в редакторе экрана блокировки (Collections)."
+                    appState.showBanner(.success("Обои записаны"))
+                } else {
+                    applyState = res.message
+                    appState.showBanner(.error("Не удалось записать"))
+                }
+            } catch {
+                applyState = "Ошибка загрузки: \(error.localizedDescription)"
+            }
+            applyingNow = false
         }
     }
 }
