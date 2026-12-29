@@ -3,8 +3,10 @@
 //  Tendies Maker
 //
 //  Применение .tendies прямо на iPhone по той же схеме, что и в mond:
-//  hotd0g (побег из песочницы) даёт доступ к контейнеру PosterBoard, а дескрипторы
-//  кладутся в .../PRBPosterExtensionDataStore/<версия>/Extensions/<расширение>/descriptors/<UUID>/
+//  доступ к PosterBoard даёт побег из песочницы (worse_query / bad_query из mond, затем
+//  hotd0g), а дескрипторы кладутся в
+//  .../PRBPosterExtensionDataStore/61/Extensions/<расширение>/descriptors/<UUID>/
+//  После записи достаточно открыть ПостерБорд и закрыть его из списка приложений.
 //
 
 import Foundation
@@ -16,19 +18,46 @@ enum PosterBoardWriter {
         let installedPath: String?
     }
 
+    enum Method: String {
+        case worseQuery = "worse_query"
+        case badQuery = "bad_query"
+        case hotd0g = "hotd0g"
+
+        var mond: MondMethod? {
+            switch self {
+            case .worseQuery: return .worseQuery
+            case .badQuery: return .badQuery
+            case .hotd0g: return nil
+            }
+        }
+
+        init(stored: String?) {
+            self = Method(rawValue: stored ?? "") ?? .hotd0g
+        }
+    }
+
+    struct Access {
+        let method: Method
+        let container: URL
+    }
+
     struct LastInstall: Codable {
         let paths: [String]
         let name: String
         let date: Date
+        let method: String?
+        let container: String?
 
-        init(paths: [String], name: String, date: Date) {
+        init(paths: [String], name: String, date: Date, method: String? = nil, container: String? = nil) {
             self.paths = paths
             self.name = name
             self.date = date
+            self.method = method
+            self.container = container
         }
 
         private enum CodingKeys: String, CodingKey {
-            case paths, path, name, date
+            case paths, path, name, date, method, container
         }
 
         // Старая запись хранила одну папку в поле path — читаем и её.
@@ -43,6 +72,8 @@ enum PosterBoardWriter {
             }
             name = try c.decode(String.self, forKey: .name)
             date = try c.decode(Date.self, forKey: .date)
+            method = try c.decodeIfPresent(String.self, forKey: .method)
+            container = try c.decodeIfPresent(String.self, forKey: .container)
         }
 
         func encode(to encoder: Encoder) throws {
@@ -50,6 +81,8 @@ enum PosterBoardWriter {
             try c.encode(paths, forKey: .paths)
             try c.encode(name, forKey: .name)
             try c.encode(date, forKey: .date)
+            try c.encodeIfPresent(method, forKey: .method)
+            try c.encodeIfPresent(container, forKey: .container)
         }
     }
 
@@ -130,35 +163,119 @@ enum PosterBoardWriter {
                                  installedPath: nil)
         }
 
-        // 2. Побег из песочницы.
-        step("hotd0g: подключаемся к siriactionsd…")
+        // 2. Доступ к PosterBoard: побеги из mond (worse_query, bad_query), затем hotd0g.
+        step("Открываем доступ к PosterBoard…")
+        let opened = openAccess()
+        guard let access = opened.access else {
+            ApplyLog.add("доступ не получен: \(opened.detail)")
+            return InstallResult(ok: false,
+                                 message: "Не удалось открыть доступ к PosterBoard (\(opened.detail)). Ограничения: bad_query — до 27.0b4, worse_query — до 27.2 и нужна App Group, hotd0g — iOS 15–27.3.",
+                                 installedPath: nil)
+        }
+        step("Доступ: \(access.method.rawValue)")
+        ApplyLog.add("PosterBoard: \(access.container.path)")
+
+        // 3. Запись дескрипторов.
+        let write: (written: [String], error: String?)
+        if let mond = access.method.mond {
+            write = writeViaMond(mond, container: access.container, descriptors: descriptors)
+        } else {
+            guard let store = extensionStore(in: access.container) else {
+                return InstallResult(ok: false,
+                                     message: "В PosterBoard нет папки PRBPosterExtensionDataStore. Откройте редактор экрана блокировки один раз и повторите.",
+                                     installedPath: nil)
+            }
+            step("Хранилище расширений: \(store.lastPathComponent)")
+            write = writeViaHotd0g(extensionsRoot: store.appendingPathComponent("Extensions"), descriptors: descriptors)
+        }
+
+        let writtenPaths = write.written
+        let written = writtenPaths.count
+        guard written > 0 else {
+            return InstallResult(ok: false,
+                                 message: "Не удалось записать дескрипторы\(write.error.map { ": \($0)" } ?? ""). Откройте PosterBoard один раз и повторите.",
+                                 installedPath: nil)
+        }
+        if access.method == .hotd0g, let first = writtenPaths.first {
+            let descriptorsDir = (first as NSString).deletingLastPathComponent
+            try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: descriptorsDir)
+        }
+        let methodName = access.method.rawValue
+        saveLastInstall(LastInstall(paths: writtenPaths, name: name, date: Date(),
+                                    method: methodName, container: access.container.path))
+        step("Записано дескрипторов: \(written) (\(methodName))")
+        return InstallResult(ok: true,
+                             message: "Готово: обои «\(name)» записаны (\(written), способ: \(methodName)). Откройте ПостерБорд и закройте его из списка приложений — перезагрузка не нужна. Затем выберите обои в редакторе экрана блокировки, раздел Collections.",
+                             installedPath: writtenPaths.first)
+    }
+
+    // MARK: - Доступ
+
+    private static func openAccess() -> (access: Access?, detail: String) {
+        var notes: [String] = []
+
+        for method in [Method.worseQuery, Method.badQuery] {
+            guard let mond = method.mond, MondAccess.isAvailable(mond) else {
+                notes.append("\(method.rawValue): нет App Group")
+                continue
+            }
+            if let container = MondAccess.findPosterBoardContainer(method: mond) {
+                ApplyLog.add("\(method.rawValue): контейнер \(container.path)")
+                return (Access(method: method, container: container), method.rawValue)
+            }
+            notes.append("\(method.rawValue): не сработал")
+        }
+
         let grant = Hotd0gBridge.shared.grantContainers()
-        guard grant.ok else {
-            return InstallResult(ok: false,
-                                 message: "hotd0g не сработал: \(grant.detail). Побег работает на iOS 15–27.3; если только что обновлялись — перезагрузите iPhone и повторите.",
-                                 installedPath: nil)
+        if grant.ok, let container = posterBoardContainer() {
+            ApplyLog.add("hotd0g: контейнер \(container.path)")
+            return (Access(method: .hotd0g, container: container), "hotd0g (\(grant.detail))")
         }
-        step("hotd0g: доступ к контейнерам получен (\(grant.detail))")
+        notes.append("hotd0g: \(grant.detail)")
+        return (nil, notes.joined(separator: "; "))
+    }
 
-        // 3. Контейнер PosterBoard.
-        step("Ищем контейнер PosterBoard…")
-        guard let container = posterBoardContainer() else {
-            return InstallResult(ok: false,
-                                 message: "Среди контейнеров не нашёлся PosterBoard. Откройте приложение PosterBoard один раз и повторите.",
-                                 installedPath: nil)
+    // MARK: - Запись через mond (worse_query / bad_query)
+
+    private static func writeViaMond(_ method: MondMethod, container: URL, descriptors: [String: [URL]]) -> (written: [String], error: String?) {
+        let fm = FileManager.default
+        // Как в mond: версия хранилища 61, папку descriptors создаём при необходимости.
+        let store = container.appendingPathComponent("Library/Application Support/PRBPosterExtensionDataStore/61")
+        var written: [String] = []
+        var lastError: String?
+
+        for (ext, folders) in descriptors.sorted(by: { $0.key < $1.key }) {
+            let destRoot = store.appendingPathComponent("Extensions").appendingPathComponent(ext).appendingPathComponent("descriptors")
+            let handle = MondAccess.grant(destRoot.path, method: method, create: true)
+            guard handle >= 0 else {
+                lastError = "\(ext): нет доступа, код \(handle)"
+                ApplyLog.add("grant \(destRoot.path) -> \(handle)")
+                continue
+            }
+            do {
+                try fm.createDirectory(at: destRoot, withIntermediateDirectories: true)
+                for folder in folders {
+                    let dest = destRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+                    try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+                    try copyContents(of: folder, into: dest)
+                    randomizeIDs(in: dest)
+                    written.append(dest.path)
+                    ApplyLog.add("записан \(ext)/descriptors/\(dest.lastPathComponent) [\(method.rawValue)]")
+                }
+            } catch {
+                lastError = "\(ext): \(error.localizedDescription)"
+                ApplyLog.add("ошибка записи — \(lastError ?? "")")
+            }
+            MondAccess.release(handle, method: method)
         }
-        ApplyLog.add("PosterBoard: \(container.path)")
+        return (written, lastError)
+    }
 
-        guard let store = extensionStore(in: container) else {
-            return InstallResult(ok: false,
-                                 message: "В PosterBoard нет папки PRBPosterExtensionDataStore. Откройте редактор экрана блокировки один раз и повторите.",
-                                 installedPath: nil)
-        }
-        step("Хранилище расширений: \(store.lastPathComponent)")
+    // MARK: - Запись через hotd0g
 
-        let extensionsRoot = store.appendingPathComponent("Extensions")
-        var writtenPaths: [String] = []
-        var written = 0
+    private static func writeViaHotd0g(extensionsRoot: URL, descriptors: [String: [URL]]) -> (written: [String], error: String?) {
+        let fm = FileManager.default
+        var written: [String] = []
         var lastError: String?
 
         for (ext, folders) in descriptors.sorted(by: { $0.key < $1.key }) {
@@ -172,31 +289,15 @@ enum PosterBoardWriter {
                     try fm.createDirectory(at: dest, withIntermediateDirectories: true)
                     try copyContents(of: folder, into: dest)
                     randomizeIDs(in: dest)
-                    written += 1
-                    writtenPaths.append(dest.path)
-                    ApplyLog.add("записан \(ext)/descriptors/\(dest.lastPathComponent)")
+                    written.append(dest.path)
+                    ApplyLog.add("записан \(ext)/descriptors/\(dest.lastPathComponent) [hotd0g]")
                 }
             } catch {
                 lastError = "\(ext): \(error.localizedDescription)"
                 ApplyLog.add("ошибка записи — \(lastError ?? "")")
             }
         }
-
-        guard written > 0 else {
-            return InstallResult(ok: false,
-                                 message: "Не удалось записать дескрипторы\(lastError.map { ": \($0)" } ?? ""). Откройте PosterBoard один раз и повторите.",
-                                 installedPath: nil)
-        }
-
-        if let first = writtenPaths.first {
-            let descriptorsDir = (first as NSString).deletingLastPathComponent
-            try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: descriptorsDir)
-        }
-        saveLastInstall(LastInstall(paths: writtenPaths, name: name, date: Date()))
-        step("Записано дескрипторов: \(written)")
-        return InstallResult(ok: true,
-                             message: "Готово: обои «\(name)» записаны (\(written)). Откройте PosterBoard и закройте его из списка приложений, затем перезагрузите iPhone и выберите обои в редакторе экрана блокировки, раздел Collections.",
-                             installedPath: writtenPaths.first)
+        return (written, lastError)
     }
 
     // MARK: - Откат
@@ -205,24 +306,44 @@ enum PosterBoardWriter {
         guard let last = lastInstall else {
             return InstallResult(ok: false, message: "Нет установок для отмены.", installedPath: nil)
         }
-        ApplyLog.add("отмена установки: \(last.paths.count) папок")
-        let grant = Hotd0gBridge.shared.grantContainers()
-        guard grant.ok else {
-            return InstallResult(ok: false, message: "hotd0g не сработал: \(grant.detail)", installedPath: nil)
-        }
+        let method = Method(stored: last.method)
+        ApplyLog.add("отмена установки (\(method.rawValue)): \(last.paths.count) папок")
         let fm = FileManager.default
         var removed = 0
-        for path in last.paths where fm.fileExists(atPath: path) {
-            do {
-                try fm.removeItem(atPath: path)
-                removed += 1
-            } catch {
-                return InstallResult(ok: false, message: "Не удалось удалить папку установки: \(error.localizedDescription)", installedPath: nil)
+
+        if let mond = method.mond {
+            for path in last.paths {
+                let handle = MondAccess.grant(path, method: mond, create: true)
+                guard handle >= 0 else { continue }
+                if fm.fileExists(atPath: path) {
+                    do {
+                        try fm.removeItem(atPath: path)
+                        removed += 1
+                    } catch {
+                        MondAccess.release(handle, method: mond)
+                        return InstallResult(ok: false, message: "Не удалось удалить папку установки: \(error.localizedDescription)", installedPath: nil)
+                    }
+                }
+                MondAccess.release(handle, method: mond)
+            }
+        } else {
+            let grant = Hotd0gBridge.shared.grantContainers()
+            guard grant.ok else {
+                return InstallResult(ok: false, message: "hotd0g не сработал: \(grant.detail)", installedPath: nil)
+            }
+            for path in last.paths where fm.fileExists(atPath: path) {
+                do {
+                    try fm.removeItem(atPath: path)
+                    removed += 1
+                } catch {
+                    return InstallResult(ok: false, message: "Не удалось удалить папку установки: \(error.localizedDescription)", installedPath: nil)
+                }
             }
         }
+
         saveLastInstall(nil)
         return InstallResult(ok: true,
-                             message: "Установка «\(last.name)» отменена (удалено папок: \(removed)). Откройте PosterBoard и закройте его из списка приложений, чтобы обои исчезли.",
+                             message: "Установка «\(last.name)» отменена (удалено папок: \(removed)). Откройте ПостерБорд и закройте его из списка приложений, чтобы обои исчезли.",
                              installedPath: nil)
     }
 

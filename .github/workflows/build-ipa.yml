@@ -82,8 +82,12 @@ jobs:
           rm -rf dist
           mkdir -p dist/Payload
           cp -R "$APP" dist/Payload/
-          # Ad-hoc подпись: установщики (AltStore/ESign/Feather) всё равно переподпишут.
-          codesign --force --deep --sign - "dist/Payload/Tendies Maker.app" || true
+          # Ad-hoc подпись с entitlements (App Group для worse_query); установщики всё равно переподпишут.
+          if [ -f "Tendies Maker/Tendies Maker.entitlements" ]; then
+            codesign --force --deep --sign - --entitlements "Tendies Maker/Tendies Maker.entitlements" "dist/Payload/Tendies Maker.app" || true
+          else
+            codesign --force --deep --sign - "dist/Payload/Tendies Maker.app" || true
+          fi
           cd dist
           zip -qry "TendiesMaker-unsigned.ipa" Payload
           shasum -a 256 "TendiesMaker-unsigned.ipa" | tee checksum.txt
