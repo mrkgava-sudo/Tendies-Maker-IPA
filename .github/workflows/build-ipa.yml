@@ -5,6 +5,9 @@ on:
     branches: [ main ]
   workflow_dispatch: {}
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-15-intel
@@ -17,7 +20,6 @@ jobs:
         run: |
           sw_vers
           xcodebuild -version
-          xcodebuild -showsdks || true
           xcodebuild -list -project "Tendies Maker.xcodeproj" || true
 
       - name: Build (unsigned, iphoneos)
@@ -31,7 +33,7 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build 2>&1 | tee build.log | grep -E "error:|warning: .*(Tendies|deprecat)|BUILD|Compiling|Linking|Signing" | tail -n 120
+            build 2>&1 | tee build.log | grep -E "error:|BUILD" | tail -n 80
 
       - name: Package IPA
         run: |
@@ -40,15 +42,13 @@ jobs:
           ls -la "$PRODUCTS"
           APP="$PRODUCTS/Tendies Maker.app"
           test -d "$APP"
-          mkdir -p dist/Payload
-          rm -rf dist/Payload
+          rm -rf dist
           mkdir -p dist/Payload
           cp -R "$APP" dist/Payload/
           # Ad-hoc подпись: установщики (AltStore/ESign/Feather) всё равно переподпишут.
           codesign --force --deep --sign - "dist/Payload/Tendies Maker.app" || true
           cd dist
           zip -qry "TendiesMaker-unsigned.ipa" Payload
-          ls -la
           shasum -a 256 "TendiesMaker-unsigned.ipa" | tee checksum.txt
           du -h "TendiesMaker-unsigned.ipa"
 
@@ -60,31 +60,38 @@ jobs:
             dist/TendiesMaker-unsigned.ipa
             dist/checksum.txt
 
-      - name: Upload to temp file host
+      - name: Publish release and temp links
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           FILE="dist/TendiesMaker-unsigned.ipa"
           SIZE=$(stat -f%z "$FILE")
-          echo "IPA size: $SIZE bytes"
+          SHA=$(shasum -a 256 "$FILE" | awk '{print $1}')
+          echo "IPA size: $SIZE bytes, sha256: $SHA"
 
-          echo "--- tmpfiles.org ---"
-          RESP=$(curl -sS --max-time 180 -F "file=@${FILE}" https://tmpfiles.org/api/v1/upload 2>&1 || true)
-          echo "$RESP" | head -c 600; echo
-          TMP_URL=$(echo "$RESP" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+          # 1) GitHub Release — постоянная ссылка на этот запуск
+          TAG="ipa-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" "${FILE}#TendiesMaker-unsigned.ipa" \
+            --title "Tendies Maker unsigned IPA (build ${GITHUB_RUN_NUMBER})" \
+            --notes "Unsigned IPA для сайдлоада (AltStore, SideStore, ESign, Feather). SHA-256: ${SHA}" || true
+          RELEASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/TendiesMaker-unsigned.ipa"
+          echo "::notice title=IPA_RELEASE_URL::${RELEASE_URL}"
+
+          # 2) tmpfiles.org
+          RESP=$(curl -sS --max-time 150 -F "file=@${FILE}" https://tmpfiles.org/api/v1/upload 2>/dev/null || true)
+          TMP_URL=$(printf '%s' "$RESP" | sed -n 's/.*"url":"\([^"]*\)".*/\1/p' | head -n1)
           TMP_DL=""
-          if [ -n "$TMP_URL" ]; then
-            TMP_DL=$(echo "$TMP_URL" | sed 's#https://tmpfiles.org/#https://tmpfiles.org/dl/#')
-          fi
+          if [ -n "$TMP_URL" ]; then TMP_DL=$(printf '%s' "$TMP_URL" | sed 's#https://tmpfiles.org/#https://tmpfiles.org/dl/#'); fi
+          echo "::notice title=IPA_URL_TMPFILES::${TMP_DL}"
 
-          echo "--- 0x0.st ---"
-          ZERO_URL=$(curl -sS --max-time 180 -A "Mozilla/5.0 (TendiesMakerCI)" -F "file=@${FILE}" https://0x0.st 2>&1 || true)
-          echo "$ZERO_URL" | head -c 300; echo
+          # 3) 0x0.st
+          ZERO=$(curl -sS --max-time 150 -A "TendiesMakerCI/1.0" -F "file=@${FILE}" https://0x0.st 2>/dev/null | tr -d '\r' | tail -n1 || true)
+          echo "::notice title=IPA_URL_0X0::${ZERO}"
 
-          echo "--- litterbox.catbox.moe (72h) ---"
-          LITTER_URL=$(curl -sS --max-time 180 -F "reqtype=fileupload" -F "time=72h" -F "fileToUpload=@${FILE}" https://litterbox.catbox.moe/resources/internals/api.php 2>&1 || true)
-          echo "$LITTER_URL" | head -c 300; echo
+          # 4) litterbox.catbox.moe (72 часа)
+          LIT=$(curl -sS --max-time 150 -F "reqtype=fileupload" -F "time=72h" -F "fileToUpload=@${FILE}" https://litterbox.catbox.moe/resources/internals/api.php 2>/dev/null | tr -d '\r' | tail -n1 || true)
+          echo "::notice title=IPA_URL_LITTERBOX::${LIT}"
 
-          echo "===IPA_URLS_BEGIN==="
-          echo "TMPFILES=$TMP_DL"
-          echo "ZEROXZERO=$ZERO_URL"
-          echo "LITTERBOX=$LITTER_URL"
-          echo "===IPA_URLS_END==="
+          # 5) uguu.se (3 часа)
+          UGUU=$(curl -sS --max-time 150 -F "files[]=@${FILE}" "https://uguu.se/upload?output=text" 2>/dev/null | tr -d '\r' | tail -n1 || true)
+          echo "::notice title=IPA_URL_UGUU::${UGUU}"
