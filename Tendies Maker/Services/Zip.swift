@@ -157,63 +157,91 @@ struct ZipArchive {
             return Int(a)
         }
 
-        let total = u16at(eocd + 10)
-        let cdOffset = u32at(eocd + 16)
-        var cursor = cdOffset
-        var result: [ZipEntry] = []
-        result.reserveCapacity(min(total, 4096))
+        var total = u16at(eocd + 10)
+        var cdOffset = u32at(eocd + 16)
 
-        for _ in 0..<total {
-            guard cursor + 46 <= bytes.count, u32at(cursor) == 0x0201_4b50 else { break }
-            let method = u16at(cursor + 10)
-            let crc = UInt32(u32at(cursor + 16))
-            var compSize = u32at(cursor + 20)
-            var uncompSize = u32at(cursor + 24)
-            let nameLen = u16at(cursor + 28)
-            let extraLen = u16at(cursor + 30)
-            let commentLen = u16at(cursor + 32)
-            var localOffset = u32at(cursor + 42)
-            let nameStart = cursor + 46
-            guard nameStart + nameLen <= bytes.count else { break }
-            let nameBytes = Array(bytes[nameStart..<(nameStart + nameLen)])
-            let name = String(decoding: nameBytes, as: UTF8.self)
-
-            // ZIP64: разбираем поле 0x0001, если размеры не влезли в 32 бита.
-            if compSize == 0xFFFF_FFFF || uncompSize == 0xFFFF_FFFF || localOffset == 0xFFFF_FFFF {
-                var p = nameStart + nameLen
-                let extraEnd = min(p + extraLen, bytes.count)
-                while p + 4 <= extraEnd {
-                    let headerID = u16at(p)
-                    let size = u16at(p + 2)
-                    if headerID == 0x0001 {
-                        var q = p + 4
-                        if uncompSize == 0xFFFF_FFFF, q + 8 <= extraEnd {
-                            uncompSize = u64at(bytes, q); q += 8
-                        }
-                        if compSize == 0xFFFF_FFFF, q + 8 <= extraEnd {
-                            compSize = u64at(bytes, q); q += 8
-                        }
-                        if localOffset == 0xFFFF_FFFF, q + 8 <= extraEnd {
-                            localOffset = u64at(bytes, q); q += 8
-                        }
-                        break
-                    }
-                    p += 4 + size
-                }
+        // ZIP64: локатор ZIP64 EOCD стоит вплотную перед обычным EOCD.
+        if eocd >= 20, u32at(eocd - 20) == 0x0706_4b50 {
+            let z64Off = u64at(bytes, eocd - 20 + 8)
+            if z64Off >= 0, z64Off + 56 <= bytes.count, u32at(z64Off) == 0x0606_4b50 {
+                total = u64at(bytes, z64Off + 32)
+                cdOffset = u64at(bytes, z64Off + 48)
             }
-
-            result.append(ZipEntry(
-                path: name,
-                method: UInt16(method),
-                uncompressedSize: uncompSize,
-                compressedSize: compSize,
-                crc32: crc,
-                localHeaderOffset: localOffset,
-                isDirectory: name.hasSuffix("/")
-            ))
-            cursor = nameStart + nameLen + extraLen + commentLen
         }
-        return result
+
+        func parseEntries(from start: Int, count: Int) -> [ZipEntry] {
+            var cursor = start
+            var result: [ZipEntry] = []
+            result.reserveCapacity(min(count, 4096))
+            for _ in 0..<count {
+                guard cursor >= 0, cursor + 46 <= bytes.count, u32at(cursor) == 0x0201_4b50 else { break }
+                let method = u16at(cursor + 10)
+                let crc = UInt32(u32at(cursor + 16))
+                var compSize = u32at(cursor + 20)
+                var uncompSize = u32at(cursor + 24)
+                let nameLen = u16at(cursor + 28)
+                let extraLen = u16at(cursor + 30)
+                let commentLen = u16at(cursor + 32)
+                var localOffset = u32at(cursor + 42)
+                let nameStart = cursor + 46
+                guard nameLen >= 0, nameStart + nameLen <= bytes.count else { break }
+                let nameBytes = Array(bytes[nameStart..<(nameStart + nameLen)])
+                var name = String(decoding: nameBytes, as: UTF8.self)
+                // Архивы, собранные на Windows, иногда пишут обратные слэши.
+                if name.contains("\\") { name = name.replacingOccurrences(of: "\\", with: "/") }
+
+                // ZIP64: разбираем поле 0x0001, если размеры не влезли в 32 бита.
+                if compSize == 0xFFFF_FFFF || uncompSize == 0xFFFF_FFFF || localOffset == 0xFFFF_FFFF {
+                    var p = nameStart + nameLen
+                    let extraEnd = min(p + extraLen, bytes.count)
+                    while p + 4 <= extraEnd {
+                        let headerID = u16at(p)
+                        let size = u16at(p + 2)
+                        if headerID == 0x0001 {
+                            var q = p + 4
+                            if uncompSize == 0xFFFF_FFFF, q + 8 <= extraEnd {
+                                uncompSize = u64at(bytes, q); q += 8
+                            }
+                            if compSize == 0xFFFF_FFFF, q + 8 <= extraEnd {
+                                compSize = u64at(bytes, q); q += 8
+                            }
+                            if localOffset == 0xFFFF_FFFF, q + 8 <= extraEnd {
+                                localOffset = u64at(bytes, q); q += 8
+                            }
+                            break
+                        }
+                        p += 4 + size
+                    }
+                }
+
+                result.append(ZipEntry(
+                    path: name,
+                    method: UInt16(method),
+                    uncompressedSize: uncompSize,
+                    compressedSize: compSize,
+                    crc32: crc,
+                    localHeaderOffset: localOffset,
+                    isDirectory: name.hasSuffix("/")
+                ))
+                cursor = nameStart + nameLen + extraLen + commentLen
+            }
+            return result
+        }
+
+        let entries = parseEntries(from: cdOffset, count: total)
+        if !entries.isEmpty || total == 0 { return entries }
+
+        // Каталог по смещению из EOCD не прочитался (архив с префиксом данных или битым
+        // смещением) — ищем центральный каталог с конца файла.
+        var candidate = eocd - 46
+        while candidate >= 0 {
+            if u32at(candidate) == 0x0201_4b50 {
+                let parsed = parseEntries(from: candidate, count: total)
+                if parsed.count == total { return parsed }
+            }
+            candidate -= 1
+        }
+        return []
     }
 
     private func u16(_ o: Int) -> UInt16 { UInt16(bytes[o]) | (UInt16(bytes[o + 1]) << 8) }

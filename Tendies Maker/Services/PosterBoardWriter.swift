@@ -102,21 +102,26 @@ enum PosterBoardWriter {
         step("Распаковываем .tendies…")
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("tendies-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: tempRoot) }
+        let extracted: [String]
         do {
-            try extract(tendiesURL, to: tempRoot)
+            extracted = try extract(tendiesURL, to: tempRoot)
         } catch {
             return InstallResult(ok: false,
                                  message: "Не удалось распаковать .tendies: \(error.localizedDescription)",
                                  installedPath: nil)
         }
+        step("Распаковано файлов: \(extracted.count)")
 
         let descriptors = normalize(findDescriptors(in: tempRoot))
         let descriptorCount = descriptors.values.reduce(0) { $0 + $1.count }
         let extNames = descriptors.keys.sorted().joined(separator: ", ")
         step("Дескрипторов в архиве: \(descriptorCount) (\(extNames))")
         guard descriptorCount > 0 else {
+            let sample = extracted.prefix(4).map { $0.count > 70 ? String($0.prefix(70)) + "…" : $0 }
+                .joined(separator: " · ")
+            let hint = sample.isEmpty ? "Архив пуст." : "Внутри: \(sample)"
             return InstallResult(ok: false,
-                                 message: "В архиве нет дескрипторов (папка descriptors/). Это не .tendies.",
+                                 message: "В архиве нет дескрипторов (папка descriptors/). \(hint)",
                                  installedPath: nil)
         }
 
@@ -218,12 +223,13 @@ enum PosterBoardWriter {
 
     // MARK: - Архив
 
-    private static func extract(_ archiveURL: URL, to destination: URL) throws {
+    private static func extract(_ archiveURL: URL, to destination: URL) throws -> [String] {
         let fm = FileManager.default
         let archive = try ZipArchive(url: archiveURL)
+        ApplyLog.add("записей в архиве: \(archive.entries.count)")
         try fm.createDirectory(at: destination, withIntermediateDirectories: true)
         let base = destination.standardizedFileURL.path
-        var files = 0
+        var written: [String] = []
         for entry in archive.entries where !entry.isDirectory {
             let parts = entry.path.split(separator: "/").map(String.init)
             if parts.isEmpty || parts.contains("..") { continue }
@@ -233,9 +239,10 @@ enum PosterBoardWriter {
             try fm.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             let data = try archive.data(for: entry)
             try data.write(to: fileURL, options: .atomic)
-            files += 1
+            written.append(entry.path)
         }
-        ApplyLog.add("распаковано файлов: \(files)")
+        ApplyLog.add("распаковано файлов: \(written.count)")
+        return written
     }
 
     // MARK: - Поиск дескрипторов в архиве
